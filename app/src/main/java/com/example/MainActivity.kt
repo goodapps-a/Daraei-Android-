@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.webkit.CookieManager
@@ -17,29 +18,47 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.view.WindowCompat
+import com.example.bridge.SecureTokenStore
 import com.example.config.DaraeiConfig
 import com.example.shell.DaraeiWebViewScreen
 import com.example.ui.theme.DaraeiTheme
+import com.example.widget.cache.WidgetSelectionStore
+import com.example.widget.worker.DaraeiWidgetSyncWorker
 
 class MainActivity : ComponentActivity() {
 
     private var activeUrl by mutableStateOf(DaraeiConfig.BASE_URL)
+    private var pendingAuthToken by mutableStateOf<String?>(null)
     private var isPwaDarkMode by mutableStateOf(false)
     private var pwaBackgroundColor by mutableStateOf(Color.White)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Default to crisp light status & navigation bars matching the PWA's default Light Mode
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
-        )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            splashScreen.setOnExitAnimationListener { splashView ->
+                splashView.remove()
+            }
+        }
 
-        activeUrl = extractTargetUrl(intent)
+        // Use the last known PWA theme if available; otherwise match the phone's current Dark/Light
+        // mode so launch background, local CoinSplash, and system bars never flash the wrong color.
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val initialDark = WidgetSelectionStore(this).getLastPwaDarkMode() ?: systemDark
+        isPwaDarkMode = initialDark
+        pwaBackgroundColor = if (initialDark) DEFAULT_DARK_BG else DEFAULT_LIGHT_BG
+
+        val barStyle = if (initialDark) {
+            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        }
+        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+
+        handleIncomingIntent(intent)
 
         setContent {
-            // Keep Android status bar & gesture navigation bar icons synced with PWA's active theme
             SideEffect {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = !isPwaDarkMode
@@ -50,7 +69,10 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     DaraeiWebViewScreen(
                         targetUrl = activeUrl,
+                        initialDarkMode = initialDark,
                         pwaBackgroundColor = pwaBackgroundColor,
+                        pendingAuthToken = pendingAuthToken,
+                        onAuthTokenDelivered = { pendingAuthToken = null },
                         onPwaThemeDetected = { bgHex, isDark ->
                             isPwaDarkMode = isDark
                             pwaBackgroundColor = parseSafeColor(bgHex, isDark)
@@ -64,7 +86,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        activeUrl = extractTargetUrl(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onPause() {
@@ -72,24 +94,40 @@ class MainActivity : ComponentActivity() {
         CookieManager.getInstance().flush()
     }
 
-    private fun extractTargetUrl(intent: Intent?): String {
+    private fun handleIncomingIntent(intent: Intent?) {
+        val dataUri = intent?.dataString
+        val authCallback = DaraeiConfig.parseAuthCallback(dataUri)
+        if (authCallback != null) {
+            authCallback.token?.let { token ->
+                SecureTokenStore(this).saveAuthToken(token)
+                DaraeiWidgetSyncWorker.enqueueImmediateSync(this)
+                pendingAuthToken = token
+            }
+            activeUrl = authCallback.targetUrl
+            intent?.data = null
+            return
+        }
+
         val explicitRoute = intent?.getStringExtra(EXTRA_TARGET_PATH)
         if (!explicitRoute.isNullOrBlank()) {
-            return DaraeiConfig.resolveSafeAppUrl(explicitRoute)
+            activeUrl = DaraeiConfig.resolveSafeAppUrl(explicitRoute)
+            return
         }
-        val dataUri = intent?.dataString
         if (!dataUri.isNullOrBlank()) {
-            return DaraeiConfig.resolveSafeAppUrl(dataUri)
+            activeUrl = DaraeiConfig.resolveSafeAppUrl(dataUri)
+            return
         }
-        return DaraeiConfig.BASE_URL
+        activeUrl = DaraeiConfig.BASE_URL
     }
 
     private fun parseSafeColor(hex: String, isDark: Boolean): Color {
         return runCatching { Color(AndroidColor.parseColor(hex)) }
-            .getOrElse { if (isDark) Color(0xFF0F172A) else Color.White }
+            .getOrElse { if (isDark) DEFAULT_DARK_BG else DEFAULT_LIGHT_BG }
     }
 
     companion object {
         const val EXTRA_TARGET_PATH = "com.example.daraei.EXTRA_TARGET_PATH"
+        private val DEFAULT_DARK_BG = Color(0xFF0B0D11)
+        private val DEFAULT_LIGHT_BG = Color(0xFFF8FAFC)
     }
 }

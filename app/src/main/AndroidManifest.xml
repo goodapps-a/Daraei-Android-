@@ -41,20 +41,69 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Deep link scheme for widget navigation and optional OAuth callback -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="daraei" />
             </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="darayi.clearworks.workers.dev"
+                    android:scheme="https" />
+            </intent-filter>
         </activity>
 
-        <!-- Widget A: Watchlist (بازارها / واچ‌لیست) -->
+        <!-- Widget Configuration Activities (Theme: Light / Dark / Liquid Glass + Asset Selection) -->
+        <activity
+            android:name=".widget.config.FeaturedWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/config_featured_title"
+            android:theme="@style/Theme.Daraei">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".widget.config.PortfolioWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/config_portfolio_title"
+            android:theme="@style/Theme.Daraei">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".widget.config.SingleAssetWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/config_single_title"
+            android:theme="@style/Theme.Daraei">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".widget.config.CustomWatchlistWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/config_custom_title"
+            android:theme="@style/Theme.Daraei">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <!-- Widget 1: Featured Assets (ارزهای منتخب) -->
         <receiver
             android:name=".widget.ui.WatchlistWidgetReceiver"
             android:exported="false"
-            android:label="@string/widget_watchlist_label">
+            android:label="@string/widget_featured_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -63,7 +112,7 @@
                 android:resource="@xml/watchlist_widget_info" />
         </receiver>
 
-        <!-- Widget B: Portfolio (سبد دارایی من) -->
+        <!-- Widget 2: Portfolio (سبد دارایی من) -->
         <receiver
             android:name=".widget.ui.PortfolioWidgetReceiver"
             android:exported="false"
@@ -74,6 +123,32 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/portfolio_widget_info" />
+        </receiver>
+
+        <!-- Widget 3: Single Asset (تک ارز) -->
+        <receiver
+            android:name=".widget.ui.SingleAssetWidgetReceiver"
+            android:exported="false"
+            android:label="@string/widget_single_asset_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/single_asset_widget_info" />
+        </receiver>
+
+        <!-- Widget 4: Custom Multi-Asset (ارزهای دلخواه) -->
+        <receiver
+            android:name=".widget.ui.CustomWatchlistWidgetReceiver"
+            android:exported="false"
+            android:label="@string/widget_custom_watchlist_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/custom_watchlist_widget_info" />
         </receiver>
     </application>
 

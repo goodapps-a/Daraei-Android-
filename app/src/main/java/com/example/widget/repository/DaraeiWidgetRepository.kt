@@ -6,18 +6,43 @@ import com.example.bridge.SecureTokenStore
 import com.example.shell.NetworkMonitor
 import com.example.widget.api.DaraeiWidgetApiService
 import com.example.widget.cache.WidgetCacheStore
+import com.example.widget.cache.WidgetIconCache
+import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.calc.PortfolioCalculator
 import com.example.widget.model.CurrencyUnit
 import com.example.widget.model.PortfolioSnapshot
 import com.example.widget.model.PortfolioSummary
+import com.example.widget.model.WatchlistItem
 import com.example.widget.model.WatchlistSnapshot
+import com.example.widget.model.WidgetThemeStyle
+import com.example.widget.ui.CustomWatchlistWidget
 import com.example.widget.ui.PortfolioWidget
+import com.example.widget.ui.SingleAssetWidget
 import com.example.widget.ui.WatchlistWidget
 import java.io.IOException
 
 data class WatchlistWidgetUiState(
     val snapshot: WatchlistSnapshot,
     val currencyUnit: CurrencyUnit,
+    val themeStyle: WidgetThemeStyle,
+)
+
+data class SingleAssetWidgetUiState(
+    val selectedAsset: WatchlistItem?,
+    val hasConfiguredSelection: Boolean,
+    val lastUpdatedEpochMillis: Long,
+    val isOffline: Boolean,
+    val currencyUnit: CurrencyUnit,
+    val themeStyle: WidgetThemeStyle,
+)
+
+data class CustomWatchlistWidgetUiState(
+    val selectedItems: List<WatchlistItem>,
+    val hasConfiguredSelection: Boolean,
+    val lastUpdatedEpochMillis: Long,
+    val isOffline: Boolean,
+    val currencyUnit: CurrencyUnit,
+    val themeStyle: WidgetThemeStyle,
 )
 
 data class PortfolioWidgetUiState(
@@ -27,31 +52,176 @@ data class PortfolioWidgetUiState(
     val isOffline: Boolean,
     val currencyUnit: CurrencyUnit,
     val privacyMode: Boolean,
+    val themeStyle: WidgetThemeStyle,
 )
 
 /**
- * Coordinates real backend fetches (when configured), live PWA bridge snapshots, encrypted token
- * reads, local JSON cache, and Glance widget updates. Never injects fake/sample numbers.
+ * Coordinates real live fetches from the Daraei Cloudflare Worker (`/api/prices`,
+ * `/api/crypto-icons?v=7`, `/api/me/data`, `/api/history`), live PWA localStorage sync,
+ * encrypted token reads, per-widget selections & themes, local JSON & icon cache, and Glance
+ * widget updates. Never injects fake or sample numbers.
  */
 class DaraeiWidgetRepository(context: Context) {
 
     private val appContext = context.applicationContext
     private val tokenStore = SecureTokenStore(appContext)
     private val cacheStore = WidgetCacheStore(appContext)
+    private val selectionStore = WidgetSelectionStore(appContext)
     private val apiService = DaraeiWidgetApiService()
     private val networkMonitor = NetworkMonitor(appContext)
 
-    fun readWatchlistUiState(): WatchlistWidgetUiState {
+    fun readAllCachedAssets(): List<WatchlistItem> = cacheStore.loadWatchlist().items
+
+    /**
+     * Fetches the live 370+ asset list directly from `GET /api/prices` so Single Asset and Custom
+     * Watchlist pickers show all real market assets immediately without opening the main app.
+     */
+    suspend fun loadAssetsForPicker(): List<WatchlistItem> {
+        val featuredIds = selectionStore.getFeaturedAssetIds()
+        if (networkMonitor.isCurrentlyOnline() && apiService.isWatchlistEndpointConfigured()) {
+            runCatching {
+                val live = apiService.fetchLivePrices(featuredIds)
+                if (!live.isNullOrEmpty()) {
+                    val existingSparklines = cacheStore.loadWatchlist().items
+                        .associate { it.id to it.sparkline }
+                    val merged = live.map { item ->
+                        val cachedSpark = existingSparklines[item.id].orEmpty()
+                        if (item.sparkline.isEmpty() && cachedSpark.isNotEmpty()) {
+                            item.copy(sparkline = cachedSpark)
+                        } else {
+                            item
+                        }
+                    }
+                    cacheStore.saveWatchlist(
+                        WatchlistSnapshot(
+                            items = merged,
+                            lastUpdatedEpochMillis = System.currentTimeMillis(),
+                            isOffline = false,
+                        ),
+                    )
+                    return merged
+                }
+            }
+        }
+        return cacheStore.loadWatchlist().items
+    }
+
+    /**
+     * Ensures live market prices are cached if a widget is rendered before the user ever opens
+     * the app or triggers background sync.
+     */
+    suspend fun ensurePricesHydrated() {
+        if (cacheStore.loadWatchlist().items.isEmpty() && networkMonitor.isCurrentlyOnline()) {
+            runCatching { loadAssetsForPicker() }
+        }
+    }
+
+    /**
+     * Prefetches real circular crypto PNG icons from `/api/crypto-icons?v=7` for the given items.
+     */
+    suspend fun prefetchIconsForItems(items: List<WatchlistItem>) {
+        if (items.isEmpty() || !networkMonitor.isCurrentlyOnline()) return
+        val pairs = items.map { it.id to it.symbol }
+        runCatching { WidgetIconCache.prefetchIcons(appContext, pairs) }
+    }
+
+    suspend fun prefetchIconsForIds(assetIds: List<String>) {
+        if (assetIds.isEmpty() || !networkMonitor.isCurrentlyOnline()) return
+        val byId = cacheStore.loadWatchlist().items.associateBy { it.id }
+        val pairs = assetIds.map { raw ->
+            val id = raw.trim().lowercase()
+            val sym = byId[id]?.symbol ?: id
+            id to sym
+        }
+        runCatching { WidgetIconCache.prefetchIcons(appContext, pairs) }
+    }
+
+    /**
+     * Ensures a selected single asset has both its real 1D sparkline (`/api/history`) and its
+     * real circular crypto icon (`/api/crypto-icons?v=7`) cached on disk before rendering.
+     */
+    suspend fun refreshSparklineForAsset(assetId: String) {
+        if (!networkMonitor.isCurrentlyOnline()) return
+        val normalizedId = assetId.trim().lowercase()
+        prefetchIconsForIds(listOf(normalizedId))
+        val spark = apiService.fetchAssetSparkline(normalizedId, range = "1D")
+        if (spark.size < 2) return
         val cached = cacheStore.loadWatchlist()
+        if (cached.items.isEmpty()) return
+        val updated = cached.items.map { item ->
+            if (item.id == normalizedId) item.copy(sparkline = spark) else item
+        }
+        cacheStore.saveWatchlist(cached.copy(items = updated))
+    }
+
+    fun readWatchlistUiState(appWidgetId: Int): WatchlistWidgetUiState {
+        val cached = cacheStore.loadWatchlist()
+        val featuredIds = selectionStore.getFeaturedAssetIds()
+        val byId = cached.items.associateBy { it.id }
+        val orderedFeatured = featuredIds.mapNotNull { byId[it] }
+            .ifEmpty { cached.items.filter { it.isFeatured } }
+            .ifEmpty { cached.items.take(9) }
         val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
         return WatchlistWidgetUiState(
-            snapshot = cached.copy(isOffline = offline),
+            snapshot = cached.copy(items = orderedFeatured, isOffline = offline),
             currencyUnit = tokenStore.getCurrencyUnit(),
+            themeStyle = selectionStore.getWidgetTheme(appWidgetId),
         )
     }
 
-    fun readPortfolioUiState(): PortfolioWidgetUiState {
-        val isLoggedIn = tokenStore.hasAuthToken()
+    fun readSingleAssetUiState(
+        appWidgetId: Int,
+        overrideAssetId: String? = null,
+    ): SingleAssetWidgetUiState {
+        val cached = cacheStore.loadWatchlist()
+        val selectedId = overrideAssetId?.takeIf { it.isNotBlank() }
+            ?: selectionStore.getSingleAssetId(appWidgetId)
+        val matched = if (selectedId != null) {
+            cached.items.firstOrNull {
+                it.id.equals(selectedId, ignoreCase = true) ||
+                    it.symbol.equals(selectedId, ignoreCase = true)
+            }
+        } else {
+            null
+        }
+        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        return SingleAssetWidgetUiState(
+            selectedAsset = matched,
+            hasConfiguredSelection = selectedId != null,
+            lastUpdatedEpochMillis = cached.lastUpdatedEpochMillis,
+            isOffline = offline,
+            currencyUnit = tokenStore.getCurrencyUnit(),
+            themeStyle = selectionStore.getWidgetTheme(appWidgetId),
+        )
+    }
+
+    fun readCustomWatchlistUiState(
+        appWidgetId: Int,
+        overrideAssetIds: List<String>? = null,
+    ): CustomWatchlistWidgetUiState {
+        val cached = cacheStore.loadWatchlist()
+        val selectedIds = overrideAssetIds?.takeIf { it.isNotEmpty() }
+            ?: selectionStore.getCustomAssetIds(appWidgetId)
+        val itemMap = cached.items.associateBy { it.id }
+        val matched = selectedIds.mapNotNull { id ->
+            val key = id.trim().lowercase()
+            itemMap[key] ?: cached.items.firstOrNull { it.symbol.equals(key, ignoreCase = true) }
+        }
+        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        return CustomWatchlistWidgetUiState(
+            selectedItems = matched,
+            hasConfiguredSelection = selectedIds.isNotEmpty(),
+            lastUpdatedEpochMillis = cached.lastUpdatedEpochMillis,
+            isOffline = offline,
+            currencyUnit = tokenStore.getCurrencyUnit(),
+            themeStyle = selectionStore.getWidgetTheme(appWidgetId),
+        )
+    }
+
+    fun readPortfolioUiState(appWidgetId: Int): PortfolioWidgetUiState {
+        val cached = cacheStore.loadPortfolio()
+        val isLoggedIn = tokenStore.hasAuthToken() || cached.holdings.isNotEmpty()
+        val themeStyle = selectionStore.getWidgetTheme(appWidgetId)
         if (!isLoggedIn) {
             return PortfolioWidgetUiState(
                 isLoggedIn = false,
@@ -60,9 +230,9 @@ class DaraeiWidgetRepository(context: Context) {
                 isOffline = !networkMonitor.isCurrentlyOnline(),
                 currencyUnit = tokenStore.getCurrencyUnit(),
                 privacyMode = tokenStore.isPrivacyModeEnabled(),
+                themeStyle = themeStyle,
             )
         }
-        val cached = cacheStore.loadPortfolio()
         val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
         return PortfolioWidgetUiState(
             isLoggedIn = true,
@@ -71,12 +241,68 @@ class DaraeiWidgetRepository(context: Context) {
             isOffline = offline,
             currencyUnit = tokenStore.getCurrencyUnit(),
             privacyMode = tokenStore.isPrivacyModeEnabled(),
+            themeStyle = themeStyle,
         )
     }
 
     /**
-     * Ingests real live data pushed directly from the trusted Daraei PWA through DaraeiJsBridge.
+     * Syncs real user state read directly from the PWA's `localStorage` (`darayi-auth-token` and
+     * `darayi-v5`) inside the trusted WebView so widgets immediately reflect featured assets,
+     * portfolio holdings, Toman/Rial, and Privacy Mode.
      */
+    suspend fun ingestPwaLocalStorageState(authToken: String?, pwaStateJson: String?) {
+        if (!authToken.isNullOrBlank()) {
+            tokenStore.saveAuthToken(authToken)
+        }
+
+        val parsed = pwaStateJson?.takeIf { it.isNotBlank() }
+            ?.let { apiService.parseUserDataResponse(it) }
+
+        if (parsed != null) {
+            if (parsed.featuredIds.isNotEmpty()) {
+                selectionStore.saveFeaturedAssetIds(parsed.featuredIds)
+            }
+            parsed.currencyUnit?.let { tokenStore.saveCurrencyUnit(it) }
+            parsed.privacyMode?.let { tokenStore.savePrivacyMode(it) }
+            parsed.isDarkTheme?.let { selectionStore.saveLastPwaDarkMode(it) }
+
+            val cachedPrices = cacheStore.loadWatchlist().items
+            val liveItems = if (cachedPrices.isEmpty() && networkMonitor.isCurrentlyOnline()) {
+                apiService.fetchLivePrices(selectionStore.getFeaturedAssetIds()).orEmpty()
+            } else {
+                cachedPrices
+            }
+            if (liveItems.isNotEmpty() && cachedPrices.isEmpty()) {
+                cacheStore.saveWatchlist(
+                    WatchlistSnapshot(
+                        items = liveItems,
+                        lastUpdatedEpochMillis = System.currentTimeMillis(),
+                        isOffline = false,
+                    ),
+                )
+            }
+
+            if (parsed.transactions.isNotEmpty() && liveItems.isNotEmpty()) {
+                val priceMap = liveItems.associateBy { it.id }
+                val computedHoldings = PortfolioCalculator.computeHoldingsFromLedger(
+                    transactions = parsed.transactions,
+                    livePricesById = priceMap,
+                )
+                cacheStore.savePortfolio(
+                    PortfolioSnapshot(
+                        holdings = computedHoldings,
+                        lastUpdatedEpochMillis = System.currentTimeMillis(),
+                        isOffline = false,
+                    ),
+                )
+                prefetchIconsForIds(computedHoldings.map { it.id })
+            }
+            prefetchIconsForIds(selectionStore.getFeaturedAssetIds())
+        }
+
+        refreshAllWidgets()
+    }
+
     fun ingestBridgeSnapshot(watchlistJson: String?, portfolioJson: String?) {
         val now = System.currentTimeMillis()
         if (!watchlistJson.isNullOrBlank()) {
@@ -109,10 +335,6 @@ class DaraeiWidgetRepository(context: Context) {
         cacheStore.clearPortfolio()
     }
 
-    /**
-     * Performs background sync against the real Daraei backend (once Worker endpoints are configured)
-     * and gracefully preserves cached real data with an offline flag when disconnected.
-     */
     suspend fun syncFromBackend(): Boolean {
         if (!networkMonitor.isCurrentlyOnline()) {
             cacheStore.markWatchlistOffline(true)
@@ -125,44 +347,87 @@ class DaraeiWidgetRepository(context: Context) {
         val token = tokenStore.getAuthToken()
         var encounteredNetworkError = false
 
-        if (apiService.isWatchlistEndpointConfigured()) {
+        // 1. If authenticated, pull real cloud user settings, featured list, and holdings
+        val cloudUserData = if (!token.isNullOrBlank()) {
             try {
-                val items = apiService.fetchWatchlist(token)
-                if (items != null) {
-                    cacheStore.saveWatchlist(
-                        WatchlistSnapshot(
-                            items = items,
-                            lastUpdatedEpochMillis = now,
-                            isOffline = false,
-                        ),
-                    )
-                }
-            } catch (_: IOException) {
-                encounteredNetworkError = true
-                cacheStore.markWatchlistOffline(true)
-            }
-        } else {
-            cacheStore.markWatchlistOffline(false)
-        }
-
-        if (!token.isNullOrBlank() && apiService.isPortfolioEndpointConfigured()) {
-            try {
-                val holdings = apiService.fetchPortfolio(token)
-                if (holdings != null) {
-                    cacheStore.savePortfolio(
-                        PortfolioSnapshot(
-                            holdings = holdings,
-                            lastUpdatedEpochMillis = now,
-                            isOffline = false,
-                        ),
-                    )
-                }
+                apiService.fetchUserData(token)
             } catch (_: IOException) {
                 encounteredNetworkError = true
                 cacheStore.markPortfolioOffline(true)
+                null
             }
-        } else if (!token.isNullOrBlank()) {
-            cacheStore.markPortfolioOffline(false)
+        } else {
+            null
+        }
+
+        if (cloudUserData != null) {
+            if (cloudUserData.featuredIds.isNotEmpty()) {
+                selectionStore.saveFeaturedAssetIds(cloudUserData.featuredIds)
+            }
+            cloudUserData.currencyUnit?.let { tokenStore.saveCurrencyUnit(it) }
+            cloudUserData.privacyMode?.let { tokenStore.savePrivacyMode(it) }
+            cloudUserData.isDarkTheme?.let { selectionStore.saveLastPwaDarkMode(it) }
+        }
+
+        // 2. Fetch live prices from GET /api/prices
+        val featuredIds = selectionStore.getFeaturedAssetIds()
+        var liveItems: List<WatchlistItem>? = null
+        try {
+            liveItems = apiService.fetchLivePrices(featuredIds)
+        } catch (_: IOException) {
+            encounteredNetworkError = true
+            cacheStore.markWatchlistOffline(true)
+        }
+
+        if (!liveItems.isNullOrEmpty()) {
+            val previousSparklines = cacheStore.loadWatchlist().items
+                .associate { it.id to it.sparkline }
+                .toMutableMap()
+
+            val pinnedSingleIds = selectionStore.getAllPinnedSingleAssetIds()
+            for (pinnedId in pinnedSingleIds) {
+                val spark = apiService.fetchAssetSparkline(pinnedId, range = "1D")
+                if (spark.size >= 2) {
+                    previousSparklines[pinnedId] = spark
+                }
+            }
+
+            val enrichedItems = liveItems.map { item ->
+                val spark = previousSparklines[item.id].orEmpty()
+                if (spark.isNotEmpty()) item.copy(sparkline = spark) else item
+            }
+
+            cacheStore.saveWatchlist(
+                WatchlistSnapshot(
+                    items = enrichedItems,
+                    lastUpdatedEpochMillis = now,
+                    isOffline = false,
+                ),
+            )
+
+            // Prefetch real crypto icons for featured, single-asset, and portfolio assets
+            val iconIdsToPrefetch = LinkedHashSet<String>()
+            iconIdsToPrefetch.addAll(featuredIds)
+            iconIdsToPrefetch.addAll(pinnedSingleIds)
+
+            // 3. Compute exact portfolio holdings against fresh live prices
+            if (cloudUserData != null) {
+                val priceMap = enrichedItems.associateBy { it.id }
+                val holdings = PortfolioCalculator.computeHoldingsFromLedger(
+                    transactions = cloudUserData.transactions,
+                    livePricesById = priceMap,
+                )
+                cacheStore.savePortfolio(
+                    PortfolioSnapshot(
+                        holdings = holdings,
+                        lastUpdatedEpochMillis = now,
+                        isOffline = false,
+                    ),
+                )
+                holdings.forEach { iconIdsToPrefetch.add(it.id) }
+            }
+
+            prefetchIconsForIds(iconIdsToPrefetch.toList())
         }
 
         refreshAllWidgets()
@@ -172,5 +437,7 @@ class DaraeiWidgetRepository(context: Context) {
     suspend fun refreshAllWidgets() {
         WatchlistWidget().updateAll(appContext)
         PortfolioWidget().updateAll(appContext)
+        SingleAssetWidget().updateAll(appContext)
+        CustomWatchlistWidget().updateAll(appContext)
     }
 }

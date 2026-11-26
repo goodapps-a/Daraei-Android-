@@ -1,15 +1,20 @@
 package com.example.widget.api
 
 import com.example.config.DaraeiConfig
+import com.example.widget.model.CurrencyUnit
+import com.example.widget.model.DaraeiUserDataPayload
 import com.example.widget.model.PortfolioHoldingInput
+import com.example.widget.model.PortfolioTransactionInput
 import com.example.widget.model.WatchlistItem
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody
+import org.json.JSONArray
+import org.json.JSONObject
 import retrofit2.Response
 import retrofit2.Retrofit
-import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.Url
@@ -17,24 +22,17 @@ import java.util.concurrent.TimeUnit
 
 interface DaraeiBackendEndpoints {
     @GET
-    suspend fun getWatchlist(
+    suspend fun getRawJson(
         @Url endpointUrl: String,
-        @Header("Authorization") authorization: String?,
-    ): Response<List<WatchlistItem>>
-
-    @GET
-    suspend fun getPortfolio(
-        @Url endpointUrl: String,
-        @Header("Authorization") authorization: String,
-    ): Response<List<PortfolioHoldingInput>>
+        @Header("Authorization") authorization: String? = null,
+    ): Response<ResponseBody>
 }
 
 /**
- * Retrofit/OkHttp client for fetching real data from the existing Daraei Cloudflare Worker.
- *
- * Strictly obeys the rule "Never guess API endpoints": if [DaraeiConfig.WATCHLIST_ENDPOINT] or
- * [DaraeiConfig.PORTFOLIO_ENDPOINT] is blank, no network request is made until exact routes from
- * `src/worker.js` are wired in.
+ * Retrofit/OkHttp client wired directly to the verified Daraei Cloudflare Worker endpoints:
+ * - `GET /api/prices` -> live market prices (`items` map of 370+ real assets)
+ * - `GET /api/me/data` -> authenticated user's holdings, featured list, watch list, and settings
+ * - `GET /api/history?id=<id>&range=1D` -> intraday price points for Single Asset sparklines
  */
 class DaraeiWidgetApiService {
 
@@ -52,30 +50,181 @@ class DaraeiWidgetApiService {
         Retrofit.Builder()
             .baseUrl(DaraeiConfig.BASE_URL)
             .client(okHttpClient)
-            .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
             .create(DaraeiBackendEndpoints::class.java)
     }
 
-    fun isWatchlistEndpointConfigured(): Boolean = DaraeiConfig.WATCHLIST_ENDPOINT.isNotBlank()
+    fun isWatchlistEndpointConfigured(): Boolean = DaraeiConfig.PRICES_ENDPOINT.isNotBlank()
 
-    fun isPortfolioEndpointConfigured(): Boolean = DaraeiConfig.PORTFOLIO_ENDPOINT.isNotBlank()
+    fun isPortfolioEndpointConfigured(): Boolean = DaraeiConfig.USER_DATA_ENDPOINT.isNotBlank()
 
-    suspend fun fetchWatchlist(authToken: String?): List<WatchlistItem>? {
-        val path = DaraeiConfig.WATCHLIST_ENDPOINT.trim()
-        if (path.isEmpty()) return null
-        val url = DaraeiConfig.resolveSafeAppUrl(path)
-        val authHeader = authToken?.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
-        val response = endpoints.getWatchlist(url, authHeader)
-        return if (response.isSuccessful) response.body() else null
+    suspend fun fetchLivePrices(
+        featuredIds: List<String> = DaraeiConfig.DEFAULT_FEATURED_IDS,
+    ): List<WatchlistItem>? {
+        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.PRICES_ENDPOINT)
+        val response = endpoints.getRawJson(url, null)
+        if (!response.isSuccessful) return null
+        val body = response.body()?.string() ?: return null
+        return parsePricesApiResponse(body, featuredIds)
     }
 
-    suspend fun fetchPortfolio(authToken: String): List<PortfolioHoldingInput>? {
-        val path = DaraeiConfig.PORTFOLIO_ENDPOINT.trim()
-        if (path.isEmpty()) return null
-        val url = DaraeiConfig.resolveSafeAppUrl(path)
-        val response = endpoints.getPortfolio(url, "Bearer $authToken")
-        return if (response.isSuccessful) response.body() else null
+    suspend fun fetchUserData(authToken: String): DaraeiUserDataPayload? {
+        if (authToken.isBlank()) return null
+        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.USER_DATA_ENDPOINT)
+        val response = endpoints.getRawJson(url, "Bearer $authToken")
+        if (!response.isSuccessful) return null
+        val body = response.body()?.string() ?: return null
+        return parseUserDataResponse(body)
+    }
+
+    suspend fun fetchAssetSparkline(assetId: String, range: String = "1D"): List<Double> {
+        val safeId = assetId.trim().lowercase()
+        if (!ASSET_ID_REGEX.matches(safeId)) return emptyList()
+        val url = DaraeiConfig.resolveSafeAppUrl(
+            "${DaraeiConfig.HISTORY_ENDPOINT}?id=$safeId&range=$range",
+        )
+        return runCatching {
+            val response = endpoints.getRawJson(url, null)
+            if (!response.isSuccessful) return@runCatching emptyList()
+            val body = response.body()?.string() ?: return@runCatching emptyList()
+            parseHistoryPoints(body)
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Parses the exact `/api/prices` response:
+     * `{ "version": 1, "updatedAt": ..., "items": { "usd": { "price": ..., "change": ..., "currency": "IRT", ... }, ... } }`
+     */
+    fun parsePricesApiResponse(
+        rawJson: String,
+        featuredIds: List<String> = DaraeiConfig.DEFAULT_FEATURED_IDS,
+    ): List<WatchlistItem>? {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val itemsObj = root.optJSONObject("items") ?: return null
+        val featuredSet = featuredIds.map { it.lowercase() }.toSet()
+        val parsed = mutableListOf<WatchlistItem>()
+
+        val keys = itemsObj.keys()
+        while (keys.hasNext()) {
+            val rawId = keys.next()
+            val id = rawId.trim().lowercase()
+            val obj = itemsObj.optJSONObject(rawId) ?: continue
+            val price = obj.optDouble("price", Double.NaN)
+            if (price.isNaN() || price <= 0.0) continue
+
+            val change = obj.optDouble("change", 0.0).takeIf { !it.isNaN() && !it.isInfinite() } ?: 0.0
+            val currency = obj.optString("currency", "IRT").trim().uppercase()
+            val kind = obj.optString("kind", "").trim().lowercase()
+            val cat = obj.optString("cat", kind).trim().lowercase()
+            val volume = obj.optDouble("volume", 0.0).takeIf { !it.isNaN() && !it.isInfinite() } ?: 0.0
+
+            val fallbackMeta = KNOWN_ASSET_METADATA[id]
+            val name = obj.optString("name", "").trim()
+                .ifBlank { fallbackMeta?.first ?: id.uppercase() }
+            val symbol = obj.optString("symbol", "").trim()
+                .ifBlank { fallbackMeta?.second ?: id.uppercase() }
+            val isUsdQuoted = currency != "IRT" && currency != "IRR" && currency != "TOMAN"
+
+            parsed += WatchlistItem(
+                id = id,
+                name = name,
+                symbol = symbol,
+                latestPrice = price,
+                changePercent = change,
+                quoteLabel = if (isUsdQuoted) currency else null,
+                isUsdQuoted = isUsdQuoted,
+                isFeatured = id in featuredSet,
+                category = cat.ifBlank { if (isUsdQuoted) "crypto" else "currency" },
+                volume = volume,
+            )
+        }
+
+        val featuredOrder = featuredIds.mapIndexed { idx, s -> s.lowercase() to idx }.toMap()
+        return parsed.sortedWith(
+            compareBy<WatchlistItem>(
+                { featuredOrder[it.id] ?: Int.MAX_VALUE },
+                {
+                    when {
+                        !it.isUsdQuoted && it.category == "currency" -> 0
+                        !it.isUsdQuoted && it.category == "gold" -> 1
+                        !it.isUsdQuoted -> 2
+                        else -> 3
+                    }
+                },
+                { -it.volume },
+                { it.name },
+            ),
+        )
+    }
+
+    /**
+     * Parses both `/api/me/data` (`{ ok: true, data: { holdings, featured, watch, settings } }`)
+     * AND localStorage `darayi-v5` (`{ holdings, featured, watch, unit, portfolioUnit, privacy, theme }`).
+     */
+    fun parseUserDataResponse(rawJson: String): DaraeiUserDataPayload? {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val dataObj = root.optJSONObject("data") ?: root
+        val settingsObj = dataObj.optJSONObject("settings") ?: dataObj
+
+        val transactions = parseTransactionsArray(dataObj.optJSONArray("holdings"))
+        val featuredIds = parseStringArray(dataObj.optJSONArray("featured"))
+        val watchIds = parseStringArray(dataObj.optJSONArray("watch"))
+
+        val rawUnit = settingsObj.optString("unit", "")
+            .ifBlank { settingsObj.optString("portfolioUnit", "") }
+            .trim()
+            .lowercase()
+        val unit = when (rawUnit) {
+            "rial", "irr" -> CurrencyUnit.RIAL
+            "toman", "irt" -> CurrencyUnit.TOMAN
+            else -> null
+        }
+
+        val privacy = when {
+            settingsObj.has("privacy") -> settingsObj.optBoolean("privacy", false)
+            dataObj.has("privacy") -> dataObj.optBoolean("privacy", false)
+            else -> null
+        }
+
+        val rawTheme = settingsObj.optString("theme", "")
+            .ifBlank { dataObj.optString("theme", "") }
+            .trim()
+            .lowercase()
+        val isDark = when (rawTheme) {
+            "dark" -> true
+            "light" -> false
+            else -> null
+        }
+
+        return DaraeiUserDataPayload(
+            transactions = transactions,
+            featuredIds = featuredIds,
+            watchIds = watchIds,
+            currencyUnit = unit,
+            privacyMode = privacy,
+            isDarkTheme = isDark,
+        )
+    }
+
+    /**
+     * Parses `/api/history?id=...&range=1D` response: `{ "points": [[ts, price], ...] }`.
+     */
+    fun parseHistoryPoints(rawJson: String): List<Double> {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val arr = root.optJSONArray("points") ?: return emptyList()
+        val values = ArrayList<Double>(arr.length())
+        for (i in 0 until arr.length()) {
+            val pair = arr.optJSONArray(i) ?: continue
+            if (pair.length() < 2) continue
+            val price = pair.optDouble(1, Double.NaN)
+            if (!price.isNaN() && !price.isInfinite() && price > 0.0) {
+                values += price
+            }
+        }
+        // Downsample smoothly to <= 36 points for clean sparkline rendering
+        if (values.size <= 36) return values
+        val step = (values.size - 1).toDouble() / 35.0
+        return List(36) { idx -> values[(idx * step).toInt().coerceAtMost(values.lastIndex)] }
     }
 
     fun parseWatchlistJson(rawJson: String): List<WatchlistItem>? {
@@ -88,5 +237,73 @@ class DaraeiWidgetApiService {
         val type = Types.newParameterizedType(List::class.java, PortfolioHoldingInput::class.java)
         val adapter = moshi.adapter<List<PortfolioHoldingInput>>(type)
         return runCatching { adapter.fromJson(rawJson) }.getOrNull()
+    }
+
+    private fun parseTransactionsArray(arr: JSONArray?): List<PortfolioTransactionInput> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<PortfolioTransactionInput>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val assetId = obj.optString("assetId", "").trim().lowercase()
+            if (assetId.isEmpty()) continue
+            val qty = obj.optDouble("qty", 0.0)
+            val buyPrice = obj.optDouble("buyPrice", 0.0)
+            val fee = obj.optDouble("fee", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            if (qty.isNaN() || qty <= 0.0 || buyPrice.isNaN()) continue
+            list += PortfolioTransactionInput(
+                assetId = assetId,
+                qty = qty,
+                buyPrice = buyPrice,
+                fee = fee,
+                side = obj.optString("side", "buy").trim().lowercase().ifBlank { "buy" },
+                wallet = obj.optString("wallet", "اصلی").ifBlank { "اصلی" },
+                toWallet = obj.optString("toWallet", "").takeIf { it.isNotBlank() },
+                date = obj.optString("date", ""),
+                createdAt = obj.optLong("createdAt", 0L),
+            )
+        }
+        return list
+    }
+
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim().lowercase()
+            if (s.isNotEmpty()) list += s
+        }
+        return list.distinct()
+    }
+
+    companion object {
+        private val ASSET_ID_REGEX = Regex("^[a-z0-9]{1,20}$")
+
+        /**
+         * Exact fallback Persian names/symbols from src/index.html `seed` for items whose `/api/prices`
+         * entry omits `name` or `symbol` (e.g. `usdt`).
+         */
+        private val KNOWN_ASSET_METADATA: Map<String, Pair<String, String>> = mapOf(
+            "usdt" to ("تتر" to "USDT"),
+            "usd" to ("دلار آمریکا" to "USD"),
+            "eur" to ("یورو" to "EUR"),
+            "gbp" to ("پوند انگلیس" to "GBP"),
+            "aed" to ("درهم امارات" to "AED"),
+            "try" to ("لیر ترکیه" to "TRY"),
+            "cad" to ("دلار کانادا" to "CAD"),
+            "gold18" to ("طلای ۱۸ عیار" to "۱۸ عیار"),
+            "gold24" to ("طلای ۲۴ عیار" to "۲۴ عیار"),
+            "gram" to ("طلای آب‌شده" to "مثقال"),
+            "coin" to ("سکه امامی" to "سکه"),
+            "bahar" to ("سکه بهار آزادی" to "بهار"),
+            "halfcoin" to ("نیم‌سکه" to "نیم"),
+            "quartercoin" to ("ربع‌سکه" to "ربع"),
+            "gramcoin" to ("سکه گرمی" to "گرمی"),
+            "silver999" to ("نقره ۹۹۹" to "نقره"),
+            "btc" to ("بیت‌کوین" to "BTC"),
+            "eth" to ("اتریوم" to "ETH"),
+            "sol" to ("سولانا" to "SOL"),
+            "bnb" to ("بایننس کوین" to "BNB"),
+            "xrp" to ("ریپل" to "XRP"),
+        )
     }
 }

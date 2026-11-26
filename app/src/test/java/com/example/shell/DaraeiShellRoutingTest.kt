@@ -79,4 +79,22 @@ class DaraeiShellRoutingTest {
         assertEquals(NavigationAction.Block, WebViewNavigationPolicy.decide("file:///etc/passwd"))
         assertEquals(NavigationAction.Block, WebViewNavigationPolicy.decide("data:text/html,<h1>x</h1>"))
     }
+
+    @Test
+    fun parseAuthCallback_extractsTokenAndTrustedPath() {
+        val payload = DaraeiConfig.parseAuthCallback(
+            "daraei://auth-callback?token=abc.def.ghi&path=%2Fportfolio",
+        )
+        assertEquals("abc.def.ghi", payload?.token)
+        assertEquals("https://darayi.clearworks.workers.dev/portfolio", payload?.targetUrl)
+    }
+
+    @Test
+    fun parseAuthCallback_rejectsUntrustedRedirectHost() {
+        val payload = DaraeiConfig.parseAuthCallback(
+            "daraei://auth-callback?token=xyz&url=https%3A%2F%2Fevil.example.com%2Fsteal",
+        )
+        assertEquals("xyz", payload?.token)
+        assertEquals(DaraeiConfig.BASE_URL, payload?.targetUrl)
+    }
 }

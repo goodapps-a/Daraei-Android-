@@ -4,6 +4,8 @@ import com.example.widget.model.CurrencyUnit
 import com.example.widget.model.PortfolioHoldingComputed
 import com.example.widget.model.PortfolioHoldingInput
 import com.example.widget.model.PortfolioSummary
+import com.example.widget.model.PortfolioTransactionInput
+import com.example.widget.model.WatchlistItem
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
@@ -14,14 +16,93 @@ import kotlin.math.abs
 /**
  * Pure financial calculation and display formatting engine for Daraei native widgets.
  *
- * Uses [BigDecimal] internally to prevent floating-point rounding drift on large Toman/Rial sums.
- * When you share your PWA's exact calculation function, any custom asset multipliers or rounding
- * rules can be synced directly in this single file.
+ * Matches the exact `ledger()`, `quoteToman()`, `totalCost()`, `totalValue()`, `pnl()`, and `roi()`
+ * formulas in `src/index.html` using [BigDecimal] to prevent floating-point drift on large sums.
  */
 object PortfolioCalculator {
 
     private const val PRIVACY_MASK = "••••••"
     private const val RIAL_MULTIPLIER = 10L
+    private const val EPSILON = 1e-10
+
+    /**
+     * Exact port of `ledger()` + `quoteToman()` from `src/index.html`:
+     * - Sorts transactions by `date` ascending, then `createdAt` (falling back to original index)
+     * - `buy`: accumulates `qty` and `cost += qty * buyPrice + fee`
+     * - `sell`: reduces `qty` and removes proportional cost `qty * (cost / oldQty)`
+     * - `transfer`: moves quantity across wallets without altering total position qty/cost
+     * - Filters active positions with `qty > 1e-10`
+     * - Converts current market price to Toman via `quoteToman`: IRT directly, USDT * live `usdt` price
+     */
+    fun computeHoldingsFromLedger(
+        transactions: List<PortfolioTransactionInput>,
+        livePricesById: Map<String, WatchlistItem>,
+    ): List<PortfolioHoldingInput> {
+        if (transactions.isEmpty()) return emptyList()
+
+        data class IndexedTx(val tx: PortfolioTransactionInput, val index: Int)
+        data class MutablePos(
+            val assetId: String,
+            var qty: Double = 0.0,
+            var cost: Double = 0.0,
+        )
+
+        val sorted = transactions
+            .mapIndexed { idx, tx -> IndexedTx(tx, idx) }
+            .sortedWith(
+                compareBy<IndexedTx>(
+                    { it.tx.date },
+                    { if (it.tx.createdAt > 0L) it.tx.createdAt else it.index.toLong() },
+                ),
+            )
+
+        val positions = LinkedHashMap<String, MutablePos>()
+        for ((tx, _) in sorted) {
+            val id = tx.assetId.trim().lowercase()
+            if (id.isEmpty()) continue
+            val pos = positions.getOrPut(id) { MutablePos(assetId = id) }
+            when (tx.side.lowercase()) {
+                "buy" -> {
+                    pos.qty += tx.qty
+                    pos.cost += tx.qty * tx.buyPrice + tx.fee
+                }
+                "sell" -> {
+                    if (pos.qty > EPSILON) {
+                        val sellQty = tx.qty.coerceAtMost(pos.qty)
+                        val proportionalCost = sellQty * (pos.cost / pos.qty)
+                        pos.qty -= sellQty
+                        pos.cost = (pos.cost - proportionalCost).coerceAtLeast(0.0)
+                    }
+                }
+                else -> {
+                    // transfer between wallets does not change total net qty or basis cost
+                }
+            }
+        }
+
+        val usdtToman = livePricesById["usdt"]?.latestPrice ?: 0.0
+
+        return positions.values
+            .filter { it.qty > EPSILON }
+            .map { pos ->
+                val market = livePricesById[pos.assetId]
+                val currentTomanPrice = when {
+                    market == null -> 0.0
+                    !market.isUsdQuoted -> market.latestPrice
+                    usdtToman > 0.0 -> market.latestPrice * usdtToman
+                    else -> 0.0
+                }
+                val avgBuyPrice = if (pos.qty > EPSILON) pos.cost / pos.qty else 0.0
+                PortfolioHoldingInput(
+                    id = pos.assetId,
+                    name = market?.name ?: pos.assetId.uppercase(),
+                    symbol = market?.symbol ?: pos.assetId.uppercase(),
+                    quantity = pos.qty,
+                    averageBuyPrice = avgBuyPrice,
+                    currentPrice = currentTomanPrice,
+                )
+            }
+    }
 
     fun calculateHolding(input: PortfolioHoldingInput): PortfolioHoldingComputed {
         val qty = BigDecimal.valueOf(input.quantity.coerceAtLeast(0.0))
@@ -129,10 +210,10 @@ object PortfolioCalculator {
             groupingSeparator = ','
             decimalSeparator = '.'
         }
-        val formatter = if (isUsdQuoted) {
-            DecimalFormat("#,##0.##", symbols)
-        } else {
-            DecimalFormat("#,##0", symbols)
+        val formatter = when {
+            isUsdQuoted && absAmount < 1.0 -> DecimalFormat("#,##0.####", symbols)
+            isUsdQuoted -> DecimalFormat("#,##0.##", symbols)
+            else -> DecimalFormat("#,##0", symbols)
         }
         val unitText = when {
             isUsdQuoted -> usdQuoteLabel ?: "USDT"

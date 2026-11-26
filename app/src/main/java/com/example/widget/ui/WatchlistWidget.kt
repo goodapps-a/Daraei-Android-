@@ -1,15 +1,20 @@
 package com.example.widget.ui
 
 import android.content.Context
+import android.view.View
+import android.widget.RemoteViews
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.action.Action
 import androidx.glance.action.clickable
+import androidx.glance.appwidget.AndroidRemoteViews
 import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
@@ -17,6 +22,7 @@ import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
@@ -28,250 +34,283 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
-import androidx.glance.text.FontWeight
-import androidx.glance.text.Text
-import androidx.glance.text.TextStyle
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import com.example.R
 import com.example.config.DaraeiConfig
+import com.example.widget.cache.WidgetIconCache
 import com.example.widget.calc.PortfolioCalculator
 import com.example.widget.model.CurrencyUnit
 import com.example.widget.model.WatchlistItem
+import com.example.widget.model.WidgetThemeStyle
 import com.example.widget.repository.DaraeiWidgetRepository
-import com.example.widget.repository.WatchlistWidgetUiState
 
 /**
- * Widget A: Native Jetpack Glance Watchlist Widget ("واچ‌لیست دارایی من").
- * Displays real synced watchlist assets (name/symbol, latest price, green/red % change),
- * respects Toman/Rial, supports manual refresh, offline badge, and tap-to-open-app.
+ * Widget 1: Featured Dashboard Assets ("ارزهای منتخب").
+ * Uses the unified native-row layout shared with CustomWatchlistWidget ("ارزهای دلخواه"):
+ * Left: real asset icon + Persian name & symbol | Right: ExtraBold price + Regular unit & Bold % change.
  */
 class WatchlistWidget : GlanceAppWidget() {
 
+    override val stateDefinition = PreferencesGlanceStateDefinition
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
         val repository = DaraeiWidgetRepository(context)
-        val uiState = repository.readWatchlistUiState()
+        repository.ensurePricesHydrated()
+        val uiState = repository.readWatchlistUiState(appWidgetId)
+        repository.prefetchIconsForItems(uiState.snapshot.items)
 
         provideContent {
-            WatchlistWidgetContent(
+            val prefs = currentState<Preferences>()
+            val themeStyle = prefs[WidgetStateKeys.THEME_STYLE]
+                ?.let { runCatching { WidgetThemeStyle.valueOf(it) }.getOrNull() }
+                ?: uiState.themeStyle
+
+            AssetListWidgetCard(
                 context = context,
-                state = uiState,
+                title = context.getString(R.string.widget_featured_label),
+                items = uiState.snapshot.items,
+                currencyUnit = uiState.currencyUnit,
+                themeStyle = themeStyle,
+                lastUpdatedEpochMillis = uiState.snapshot.lastUpdatedEpochMillis,
+                isOffline = uiState.snapshot.isOffline,
+                emptyMessage = context.getString(R.string.widget_open_to_sync),
+                openAction = actionStartActivity(
+                    createOpenAppIntent(context, DaraeiConfig.WATCHLIST_PAGE_PATH),
+                ),
             )
         }
     }
+}
 
-    @Composable
-    private fun WatchlistWidgetContent(
-        context: Context,
-        state: WatchlistWidgetUiState,
+/**
+ * Unified list widget layout used identically by both "ارزهای منتخب" and "ارزهای دلخواه".
+ */
+@Composable
+internal fun AssetListWidgetCard(
+    context: Context,
+    title: String,
+    items: List<WatchlistItem>,
+    currencyUnit: CurrencyUnit,
+    themeStyle: WidgetThemeStyle,
+    lastUpdatedEpochMillis: Long,
+    isOffline: Boolean,
+    emptyMessage: String,
+    openAction: Action,
+) {
+    val palette = WidgetThemePalettes.forStyle(context, themeStyle)
+    val unitShort = if (currencyUnit == CurrencyUnit.RIAL) {
+        context.getString(R.string.unit_rial_short)
+    } else {
+        context.getString(R.string.unit_toman_short)
+    }
+    val updatedTime = formatUpdateTime(
+        epochMillis = lastUpdatedEpochMillis,
+        neverText = context.getString(R.string.widget_never_updated),
+    )
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .applyCardBackground(palette)
+            .padding(14.dp),
     ) {
-        val openWatchlistAction = actionStartActivity(
-            createOpenAppIntent(context, DaraeiConfig.WATCHLIST_PAGE_PATH),
-        )
-        val tomanLabel = context.getString(R.string.unit_toman)
-        val rialLabel = context.getString(R.string.unit_rial)
-        val updatedTime = formatUpdateTime(
-            epochMillis = state.snapshot.lastUpdatedEpochMillis,
-            neverText = context.getString(R.string.widget_never_updated),
-        )
-
-        Column(
+        // Header row
+        Row(
             modifier = GlanceModifier
-                .fillMaxSize()
-                .background(WidgetColors.cardBackground)
-                .cornerRadius(20.dp)
-                .padding(14.dp),
+                .fillMaxWidth()
+                .clickable(openAction),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Header row: Refresh button (left), offline badge & title (right)
-            Row(
+            Box(
                 modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .clickable(openWatchlistAction),
-                verticalAlignment = Alignment.CenterVertically,
+                    .size(28.dp)
+                    .background(palette.rowBgColor)
+                    .cornerRadius(14.dp)
+                    .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = GlanceModifier
-                        .size(34.dp)
-                        .background(WidgetColors.rowSurface)
-                        .cornerRadius(17.dp)
-                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Image(
-                        provider = ImageProvider(R.drawable.ic_widget_refresh),
-                        contentDescription = context.getString(R.string.cd_refresh_button),
-                        modifier = GlanceModifier.size(18.dp),
-                    )
-                }
-
-                Spacer(modifier = GlanceModifier.width(8.dp))
-
-                if (state.snapshot.isOffline) {
-                    Box(
-                        modifier = GlanceModifier
-                            .background(WidgetColors.offlineBadgeBg)
-                            .cornerRadius(8.dp)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = context.getString(R.string.widget_offline_badge),
-                            style = TextStyle(
-                                color = WidgetColors.offlineBadgeText,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                        )
-                    }
-                    Spacer(modifier = GlanceModifier.width(6.dp))
-                }
-
-                Column(
-                    modifier = GlanceModifier.defaultWeight(),
-                    horizontalAlignment = Alignment.End,
-                ) {
-                    Text(
-                        text = context.getString(R.string.widget_watchlist_label),
-                        style = TextStyle(
-                            color = WidgetColors.textPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = "${context.getString(R.string.widget_last_update_prefix)} $updatedTime",
-                        style = TextStyle(
-                            color = WidgetColors.textSecondary,
-                            fontSize = 10.sp,
-                        ),
-                        maxLines = 1,
-                    )
-                }
-
-                Spacer(modifier = GlanceModifier.width(8.dp))
-
                 Image(
-                    provider = ImageProvider(R.drawable.ic_daraei_pwa_mark),
-                    contentDescription = context.getString(R.string.daraei_logo_desc),
-                    modifier = GlanceModifier.size(26.dp),
+                    provider = ImageProvider(R.drawable.ic_widget_refresh),
+                    contentDescription = context.getString(R.string.cd_refresh_button),
+                    modifier = GlanceModifier.size(15.dp),
                 )
             }
 
-            Spacer(modifier = GlanceModifier.height(10.dp))
+            Spacer(modifier = GlanceModifier.width(8.dp))
 
-            if (state.snapshot.items.isEmpty()) {
+            if (isOffline) {
                 Box(
                     modifier = GlanceModifier
-                        .fillMaxSize()
-                        .background(WidgetColors.rowSurface)
-                        .cornerRadius(14.dp)
-                        .clickable(openWatchlistAction)
-                        .padding(14.dp),
-                    contentAlignment = Alignment.Center,
+                        .background(palette.offlineBadgeBg)
+                        .cornerRadius(8.dp)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
-                    Text(
-                        text = context.getString(R.string.widget_open_to_sync),
-                        style = TextStyle(
-                            color = WidgetColors.textSecondary,
-                            fontSize = 12.sp,
-                        ),
+                    VazirmatnWidgetText(
+                        context = context,
+                        text = context.getString(R.string.widget_offline_badge),
+                        colorArgb = palette.offlineBadgeTextArgb,
+                        sizeSp = 10f,
+                        weight = VazirmatnWeight.MEDIUM,
                     )
                 }
-            } else {
-                LazyColumn(
-                    modifier = GlanceModifier.fillMaxSize(),
-                ) {
-                    items(state.snapshot.items, itemId = { it.id.hashCode().toLong() }) { item ->
-                        WatchlistItemRow(
-                            item = item,
-                            currencyUnit = state.currencyUnit,
-                            tomanLabel = tomanLabel,
-                            rialLabel = rialLabel,
-                            onClick = openWatchlistAction,
-                        )
-                    }
+                Spacer(modifier = GlanceModifier.width(6.dp))
+            }
+
+            Column(
+                modifier = GlanceModifier.defaultWeight(),
+                horizontalAlignment = Alignment.End,
+            ) {
+                VazirmatnWidgetText(
+                    context = context,
+                    text = title,
+                    colorArgb = palette.textPrimaryArgb,
+                    sizeSp = 14f,
+                    weight = VazirmatnWeight.SEMIBOLD,
+                )
+                VazirmatnWidgetText(
+                    context = context,
+                    text = "${context.getString(R.string.widget_last_update_prefix)} $updatedTime",
+                    colorArgb = palette.textSecondaryArgb,
+                    sizeSp = 10f,
+                    weight = VazirmatnWeight.REGULAR,
+                )
+            }
+
+            Spacer(modifier = GlanceModifier.width(8.dp))
+
+            Image(
+                provider = ImageProvider(R.drawable.ic_daraei_pwa_mark),
+                contentDescription = context.getString(R.string.daraei_logo_desc),
+                modifier = GlanceModifier.size(26.dp),
+            )
+        }
+
+        Spacer(modifier = GlanceModifier.height(10.dp))
+
+        Box(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(palette.divider),
+        ) {}
+
+        Spacer(modifier = GlanceModifier.height(2.dp))
+
+        if (items.isEmpty()) {
+            Box(
+                modifier = GlanceModifier
+                    .fillMaxSize()
+                    .clickable(openAction)
+                    .padding(14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                VazirmatnWidgetText(
+                    context = context,
+                    text = emptyMessage,
+                    colorArgb = palette.textSecondaryArgb,
+                    sizeSp = 12f,
+                    weight = VazirmatnWeight.MEDIUM,
+                    multiline = true,
+                )
+            }
+        } else {
+            LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
+                items(items, itemId = { it.id.hashCode().toLong() }) { item ->
+                    UnifiedAssetRow(
+                        context = context,
+                        item = item,
+                        palette = palette,
+                        currencyUnit = currencyUnit,
+                        unitShort = unitShort,
+                        onClick = openAction,
+                    )
                 }
             }
         }
     }
+}
 
-    @Composable
-    private fun WatchlistItemRow(
-        item: WatchlistItem,
-        currencyUnit: CurrencyUnit,
-        tomanLabel: String,
-        rialLabel: String,
-        onClick: androidx.glance.action.Action,
-    ) {
-        val changeColor = if (item.changePercent >= 0.0) {
-            WidgetColors.positiveGreen
+/**
+ * Inflates `widget_row_asset.xml` via a single native RemoteViews per row so the middle
+ * `layout_weight="1"` asset name column NEVER collapses on Xiaomi MIUI/HyperOS or any launcher:
+ * Left: Circular Icon -> Name (SemiBold) + Symbol (Regular)
+ * Right: Price (ExtraBold) + Unit (Regular) over % Change (Bold, green/red).
+ */
+@Composable
+internal fun UnifiedAssetRow(
+    context: Context,
+    item: WatchlistItem,
+    palette: WidgetPalette,
+    currencyUnit: CurrencyUnit,
+    unitShort: String,
+    onClick: Action,
+) {
+    val changeColorArgb = if (item.changePercent >= 0.0) {
+        palette.positiveGreenArgb
+    } else {
+        palette.negativeRedArgb
+    }
+    val priceNumber = PortfolioCalculator.formatMoney(
+        amountInToman = item.latestPrice,
+        unit = currencyUnit,
+        privacyMode = false,
+        isUsdQuoted = item.isUsdQuoted,
+        usdQuoteLabel = "",
+        tomanLabel = "",
+        rialLabel = "",
+    ).trim()
+    val unitLabel = if (item.isUsdQuoted) {
+        item.quoteLabel ?: "USDT"
+    } else {
+        unitShort
+    }
+    val formattedPercent = PortfolioCalculator.formatPercent(item.changePercent)
+    val cachedBitmap = WidgetIconCache.getCachedBitmap(context, item.id, item.symbol)
+    val fallbackRes = AssetIconResolver.resolveDrawableRes(
+        symbol = item.symbol,
+        name = item.name,
+        id = item.id,
+    )
+    val showSymbol = item.symbol.isNotBlank() && !item.symbol.equals(item.name, ignoreCase = true)
+
+    val rowRv = RemoteViews(context.packageName, R.layout.widget_row_asset).apply {
+        if (cachedBitmap != null) {
+            setImageViewBitmap(R.id.row_asset_icon, cachedBitmap)
         } else {
-            WidgetColors.negativeRed
+            setImageViewResource(R.id.row_asset_icon, fallbackRes)
         }
-        val formattedPrice = PortfolioCalculator.formatMoney(
-            amountInToman = item.latestPrice,
-            unit = currencyUnit,
-            privacyMode = false,
-            isUsdQuoted = item.isUsdQuoted,
-            usdQuoteLabel = item.quoteLabel,
-            tomanLabel = tomanLabel,
-            rialLabel = rialLabel,
+        setTextViewText(R.id.row_asset_name, item.name)
+        setTextColor(R.id.row_asset_name, palette.textPrimaryArgb)
+
+        if (showSymbol) {
+            setViewVisibility(R.id.row_asset_symbol, View.VISIBLE)
+            setTextViewText(R.id.row_asset_symbol, item.symbol)
+            setTextColor(R.id.row_asset_symbol, palette.textSecondaryArgb)
+        } else {
+            setViewVisibility(R.id.row_asset_symbol, View.GONE)
+        }
+
+        setTextViewText(R.id.row_asset_price, priceNumber)
+        setTextColor(R.id.row_asset_price, palette.textPrimaryArgb)
+
+        setTextViewText(R.id.row_asset_unit, unitLabel)
+        setTextColor(R.id.row_asset_unit, palette.textSecondaryArgb)
+
+        setTextViewText(R.id.row_asset_change, formattedPercent)
+        setTextColor(R.id.row_asset_change, changeColorArgb)
+
+        setInt(R.id.row_divider, "setBackgroundColor", palette.dividerArgb)
+    }
+
+    Box(
+        modifier = GlanceModifier
+            .fillMaxWidth()
+            .clickable(onClick),
+    ) {
+        AndroidRemoteViews(
+            remoteViews = rowRv,
+            modifier = GlanceModifier.fillMaxWidth(),
         )
-        val formattedPercent = PortfolioCalculator.formatPercent(item.changePercent)
-
-        Column(modifier = GlanceModifier.fillMaxWidth().padding(bottom = 6.dp)) {
-            Row(
-                modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .background(WidgetColors.rowSurface)
-                    .cornerRadius(12.dp)
-                    .clickable(onClick)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(horizontalAlignment = Alignment.Start) {
-                    Text(
-                        text = formattedPrice,
-                        style = TextStyle(
-                            color = WidgetColors.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = formattedPercent,
-                        style = TextStyle(
-                            color = changeColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        maxLines = 1,
-                    )
-                }
-
-                Spacer(modifier = GlanceModifier.defaultWeight())
-
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = item.name,
-                        style = TextStyle(
-                            color = WidgetColors.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        maxLines = 1,
-                    )
-                    if (item.symbol.isNotBlank()) {
-                        Text(
-                            text = item.symbol,
-                            style = TextStyle(
-                                color = WidgetColors.textSecondary,
-                                fontSize = 10.sp,
-                            ),
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
     }
 }

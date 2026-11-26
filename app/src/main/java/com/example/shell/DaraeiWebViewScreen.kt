@@ -6,14 +6,16 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -29,9 +31,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,7 +59,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -79,7 +80,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -89,15 +89,18 @@ import com.example.R
 import com.example.bridge.DaraeiJsBridge
 import com.example.config.DaraeiConfig
 import com.example.ui.theme.EmeraldBright
-import com.example.ui.theme.InkDark
-import com.example.ui.theme.IvorySurface
 import com.example.widget.worker.DaraeiWidgetSyncWorker
+import kotlinx.coroutines.delay
+import org.json.JSONObject
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun DaraeiWebViewScreen(
     targetUrl: String,
+    initialDarkMode: Boolean,
     pwaBackgroundColor: Color,
+    pendingAuthToken: String?,
+    onAuthTokenDelivered: () -> Unit,
     onPwaThemeDetected: (bgColorHex: String, isDark: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -108,20 +111,45 @@ fun DaraeiWebViewScreen(
     )
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var splashWebViewRef by remember { mutableStateOf<WebView?>(null) }
     var currentPageUrl by remember { mutableStateOf<String?>(targetUrl) }
     var canGoBack by remember { mutableStateOf(false) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
-    var hasCompletedInitialLoad by remember { mutableStateOf(false) }
     var hasMainFrameError by remember { mutableStateOf(false) }
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
 
-    // Ensure background widget sync is registered once the app runs
+    // Local exact CoinSplash v3 state: plays immediately from local assets and holds cleanly on
+    // its final resting frame until the live website finishes loading.
+    var isInitialSiteReady by remember { mutableStateOf(false) }
+    var splashReachedEnd by remember { mutableStateOf(false) }
+    var showLocalSplash by remember { mutableStateOf(true) }
+
     LaunchedEffect(Unit) {
         DaraeiWidgetSyncWorker.schedulePeriodicSync(context)
+        DaraeiWidgetSyncWorker.enqueueImmediateSync(context)
     }
 
-    // Zero-permission SAF file picker for any <input type="file"> inside the PWA (Play Policy compliant)
+    // Safety fallback so slow or offline connections never trap the user on the splash screen
+    LaunchedEffect(Unit) {
+        delay(6500L)
+        if (!isInitialSiteReady) {
+            isInitialSiteReady = true
+        }
+    }
+
+    // Release the held final frame of local CoinSplash as soon as BOTH animation end AND site load complete
+    LaunchedEffect(isInitialSiteReady, splashReachedEnd, hasMainFrameError) {
+        if ((isInitialSiteReady || hasMainFrameError) && splashReachedEnd && showLocalSplash) {
+            splashWebViewRef?.evaluateJavascript(
+                "window.__releaseSplash && window.__releaseSplash();",
+                null,
+            )
+            delay(380L)
+            showLocalSplash = false
+        }
+    }
+
     val multipleFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -137,12 +165,10 @@ fun DaraeiWebViewScreen(
         pendingFileChooserCallback = null
     }
 
-    // Handle Android Back button via WebView history first
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
     }
 
-    // Load updated deep-link URL when Activity receives a new Intent
     LaunchedEffect(targetUrl) {
         val currentWebView = webViewRef ?: return@LaunchedEffect
         if (targetUrl.isNotBlank() && currentWebView.url != targetUrl) {
@@ -151,23 +177,35 @@ fun DaraeiWebViewScreen(
         }
     }
 
-    // Sync WebView backing color whenever the PWA switches between Light and Dark mode
     LaunchedEffect(pwaBackgroundColor) {
         webViewRef?.setBackgroundColor(pwaBackgroundColor.toArgb())
     }
 
-    // Automatically recover when internet connection returns after an offline error
+    // Switch cache strategy dynamically so offline launches serve the last cached PWA data
     LaunchedEffect(isOnline) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        wv.settings.cacheMode = if (isOnline) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
         if (isOnline && hasMainFrameError) {
             hasMainFrameError = false
-            val wv = webViewRef
-            if (wv != null) {
-                if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
-                    wv.loadUrl(targetUrl)
-                } else {
-                    wv.reload()
-                }
+            if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
+                wv.loadUrl(targetUrl)
+            } else {
+                wv.reload()
             }
+        }
+    }
+
+    // Deliver auth token returned from Chrome Custom Tab or https/#login_token deep link
+    LaunchedEffect(pendingAuthToken, isLoading) {
+        val token = pendingAuthToken ?: return@LaunchedEffect
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (!isLoading && DaraeiConfig.isTrustedOriginUrl(currentPageUrl)) {
+            deliverAuthTokenToPwa(wv, token)
+            onAuthTokenDelivered()
         }
     }
 
@@ -176,6 +214,12 @@ fun DaraeiWebViewScreen(
             pendingFileChooserCallback?.onReceiveValue(null)
             pendingFileChooserCallback = null
             CookieManager.getInstance().flush()
+            splashWebViewRef?.apply {
+                removeJavascriptInterface("DaraeiSplash")
+                stopLoading()
+                destroy()
+            }
+            splashWebViewRef = null
             webViewRef?.apply {
                 removeJavascriptInterface(DaraeiConfig.JS_BRIDGE_NAME)
                 stopLoading()
@@ -193,8 +237,8 @@ fun DaraeiWebViewScreen(
             .background(pwaBackgroundColor)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
-        // WebView sits directly inside AndroidView (no SwipeRefreshLayout) so the PWA's own
-        // pull-to-refresh gesture and custom animation work smoothly without ghosting or clipping.
+        // Main live PWA WebView (no SwipeRefreshLayout; overScrollMode=NEVER & isNestedScrollingEnabled=false
+        // so downward drag at scrollY==0 always triggers the PWA's own glowing-dot setupPullToRefresh).
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
@@ -205,12 +249,14 @@ fun DaraeiWebViewScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                    // Keep opaque light backdrop so translucent headers/cards never show black
-                    // ghost trails or dark corners while scrolling.
-                    setBackgroundColor(AndroidColor.WHITE)
+                    setBackgroundColor(pwaBackgroundColor.toArgb())
                     overScrollMode = View.OVER_SCROLL_NEVER
+                    isNestedScrollingEnabled = false
 
-                    configureDaraeiWebViewSettings(this)
+                    configureDaraeiWebViewSettings(
+                        webView = this,
+                        isOnline = networkMonitor.isCurrentlyOnline(),
+                    )
 
                     val jsBridge = DaraeiJsBridge(
                         context = ctx,
@@ -256,17 +302,29 @@ fun DaraeiWebViewScreen(
                             isLoading = true
                             hasMainFrameError = false
                             canGoBack = view?.canGoBack() == true
+                            // Prevent the live site from replaying a duplicate coin splash since our
+                            // local CoinSplash overlay already plays it cleanly at 0ms.
+                            if (DaraeiConfig.isTrustedOriginUrl(url)) {
+                                view?.evaluateJavascript(SKIP_REMOTE_SPLASH_JS, null)
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             currentPageUrl = url
                             isLoading = false
-                            hasCompletedInitialLoad = true
+                            isInitialSiteReady = true
                             canGoBack = view?.canGoBack() == true
                             CookieManager.getInstance().flush()
                             if (DaraeiConfig.isTrustedOriginUrl(url)) {
+                                view?.evaluateJavascript(SKIP_REMOTE_SPLASH_JS, null)
                                 view?.evaluateJavascript(THEME_OBSERVER_JS, null)
+                                view?.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                                val token = pendingAuthToken
+                                if (!token.isNullOrBlank() && view != null) {
+                                    deliverAuthTokenToPwa(view, token)
+                                    onAuthTokenDelivered()
+                                }
                             }
                         }
 
@@ -278,7 +336,7 @@ fun DaraeiWebViewScreen(
                             super.onReceivedError(view, request, error)
                             if (request?.isForMainFrame == true) {
                                 isLoading = false
-                                hasCompletedInitialLoad = true
+                                isInitialSiteReady = true
                                 hasMainFrameError = true
                             }
                         }
@@ -289,6 +347,7 @@ fun DaraeiWebViewScreen(
                             loadProgress = newProgress
                             if (newProgress >= 100) {
                                 isLoading = false
+                                isInitialSiteReady = true
                             }
                         }
 
@@ -359,9 +418,9 @@ fun DaraeiWebViewScreen(
             },
         )
 
-        // Subtle top progress bar while navigating inside the PWA
+        // Subtle top progress bar while navigating inside the PWA (hidden while splash is covering)
         AnimatedVisibility(
-            visible = isLoading && hasCompletedInitialLoad && !hasMainFrameError,
+            visible = isLoading && !hasMainFrameError && !showLocalSplash,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter),
@@ -377,33 +436,62 @@ fun DaraeiWebViewScreen(
             )
         }
 
-        // Crisp PWA-matched light splash overlay until the first frame finishes loading
+        // Non-blocking offline banner when cached PWA data is being viewed offline
         AnimatedVisibility(
-            visible = !hasCompletedInitialLoad && isOnline && !hasMainFrameError,
+            visible = !isOnline && !hasMainFrameError && !showLocalSplash,
             enter = fadeIn(),
             exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
         ) {
-            InitialLoadingOverlay()
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f),
+                shadowElevation = 4.dp,
+                modifier = Modifier.testTag("offline_cached_banner"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WifiOff,
+                        contentDescription = stringResource(R.string.offline_icon_desc),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.offline_cached_banner),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
 
-        // Dedicated Persian RTL No-Internet / Connection Error Screen
+        // Full error screen ONLY when the page could not load even from cache
         AnimatedVisibility(
-            visible = !isOnline || hasMainFrameError,
+            visible = hasMainFrameError && !showLocalSplash,
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
             ConnectionErrorScreen(
                 isOffline = !isOnline,
                 onRetry = {
-                    if (networkMonitor.isCurrentlyOnline()) {
-                        hasMainFrameError = false
-                        val wv = webViewRef
-                        if (wv != null) {
-                            if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
-                                wv.loadUrl(targetUrl)
-                            } else {
-                                wv.reload()
-                            }
+                    hasMainFrameError = false
+                    val wv = webViewRef
+                    if (wv != null) {
+                        wv.settings.cacheMode = if (networkMonitor.isCurrentlyOnline()) {
+                            WebSettings.LOAD_DEFAULT
+                        } else {
+                            WebSettings.LOAD_CACHE_ELSE_NETWORK
+                        }
+                        if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
+                            wv.loadUrl(targetUrl)
+                        } else {
+                            wv.reload()
                         }
                     }
                 },
@@ -412,11 +500,62 @@ fun DaraeiWebViewScreen(
                 },
             )
         }
+
+        // Local exact site 3D CoinSplash v3 overlay: plays immediately at 0ms from local assets
+        // and holds calmly on its final frame until the live website finishes loading.
+        AnimatedVisibility(
+            visible = showLocalSplash,
+            exit = fadeOut(animationSpec = tween(durationMillis = 320)),
+        ) {
+            val splashMode = if (initialDarkMode) "dark" else "light"
+            val splashBgArgb = if (initialDarkMode) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+            val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("local_coin_splash_overlay"),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        setBackgroundColor(splashBgArgb)
+                        overScrollMode = View.OVER_SCROLL_NEVER
+                        settings.apply {
+                            javaScriptEnabled = true
+                            allowFileAccess = true
+                            allowFileAccessFromFileURLs = true
+                            allowUniversalAccessFromFileURLs = false
+                            domStorageEnabled = false
+                            cacheMode = WebSettings.LOAD_NO_CACHE
+                        }
+                        addJavascriptInterface(
+                            object {
+                                @JavascriptInterface
+                                fun onSplashReachedEnd() {
+                                    mainHandler.post { splashReachedEnd = true }
+                                }
+
+                                @JavascriptInterface
+                                fun onSplashFinished() {
+                                    mainHandler.post { showLocalSplash = false }
+                                }
+                            },
+                            "DaraeiSplash",
+                        )
+                        splashWebViewRef = this
+                        loadUrl("file:///android_asset/splash/index.html?mode=$splashMode")
+                    }
+                },
+            )
+        }
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-private fun configureDaraeiWebViewSettings(webView: WebView) {
+private fun configureDaraeiWebViewSettings(webView: WebView, isOnline: Boolean) {
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
     cookieManager.setAcceptThirdPartyCookies(webView, true)
@@ -425,7 +564,7 @@ private fun configureDaraeiWebViewSettings(webView: WebView) {
         javaScriptEnabled = true
         domStorageEnabled = true
         databaseEnabled = true
-        cacheMode = WebSettings.LOAD_DEFAULT
+        cacheMode = if (isOnline) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
         loadsImagesAutomatically = true
         useWideViewPort = true
         loadWithOverviewMode = true
@@ -438,12 +577,86 @@ private fun configureDaraeiWebViewSettings(webView: WebView) {
         allowContentAccess = true
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         mediaPlaybackRequiresUserGesture = true
-        // Prevent Android Dark Mode from forcibly inverting the PWA's own Light Mode CSS
+        if (!userAgentString.contains(DaraeiConfig.APP_USER_AGENT_MARKER)) {
+            userAgentString = "$userAgentString ${DaraeiConfig.APP_USER_AGENT_MARKER}"
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             isAlgorithmicDarkeningAllowed = false
         }
     }
 }
+
+private fun deliverAuthTokenToPwa(webView: WebView, token: String) {
+    val quotedToken = JSONObject.quote(token)
+    val script = """
+        (function() {
+          try {
+            localStorage.setItem('darayi-auth-token', $quotedToken);
+            if (typeof checkSession === 'function') {
+              checkSession(true);
+            } else {
+              location.hash = 'login_token=' + encodeURIComponent($quotedToken);
+              location.reload();
+            }
+          } catch (e) {}
+        })();
+    """.trimIndent()
+    webView.evaluateJavascript(script, null)
+}
+
+/**
+ * Prevents the live PWA from playing a second duplicate splash after our local CoinSplash v3 runs.
+ */
+private const val SKIP_REMOTE_SPLASH_JS = """
+(function() {
+  try {
+    sessionStorage.setItem('darayi_splashed', '1');
+    var sp = document.getElementById('coin-splash');
+    if (sp) sp.remove();
+  } catch (e) {}
+})();
+"""
+
+/**
+ * Trusted-origin observer syncing `localStorage['darayi-auth-token']` and `localStorage['darayi-v5']`
+ * directly into the Android widget store whenever the user logs in, edits featured assets, adds a
+ * holding, switches Toman/Rial, or toggles Privacy Mode.
+ */
+private const val PWA_STATE_SYNC_JS = """
+(function() {
+  if (window.__daraeiStateSyncInstalled) return;
+  window.__daraeiStateSyncInstalled = true;
+  var lastPayload = '';
+  function pushState() {
+    try {
+      if (!window.DaraeiAndroid || typeof window.DaraeiAndroid.syncPwaState !== 'function') return;
+      var tok = localStorage.getItem('darayi-auth-token') || '';
+      var st = localStorage.getItem('darayi-v5') || '';
+      var sig = tok + '|' + st;
+      if (sig === lastPayload) return;
+      lastPayload = sig;
+      window.DaraeiAndroid.syncPwaState(tok, st);
+    } catch (e) {}
+  }
+  pushState();
+  var origSetItem = Storage.prototype.setItem;
+  Storage.prototype.setItem = function(k, v) {
+    origSetItem.apply(this, arguments);
+    if (k === 'darayi-v5' || k === 'darayi-auth-token') {
+      setTimeout(pushState, 80);
+    }
+  };
+  var origRemoveItem = Storage.prototype.removeItem;
+  Storage.prototype.removeItem = function(k) {
+    origRemoveItem.apply(this, arguments);
+    if (k === 'darayi-v5' || k === 'darayi-auth-token') {
+      setTimeout(pushState, 80);
+    }
+  };
+  window.addEventListener('storage', pushState);
+  document.addEventListener('visibilitychange', pushState);
+})();
+"""
 
 /**
  * Read-only observer injected strictly on the trusted Daraei origin to keep Android's status bar,
@@ -468,7 +681,8 @@ private const val THEME_OBSERVER_JS = """
     try {
       var bodyBg = parseRgb(getComputedStyle(document.body).backgroundColor);
       var htmlBg = parseRgb(getComputedStyle(document.documentElement).backgroundColor);
-      var rgb = bodyBg || htmlBg || [255, 255, 255];
+      var rgb = bodyBg || htmlBg;
+      if (!rgb) return;
       var luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
       var hasDarkClass = document.documentElement.classList.contains('dark') ||
                          document.body.classList.contains('dark') ||
@@ -488,57 +702,6 @@ private const val THEME_OBSERVER_JS = """
   }
 })();
 """
-
-@Composable
-private fun InitialLoadingOverlay() {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(IvorySurface)
-            .testTag("initial_loading_overlay"),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.padding(32.dp),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = IvorySurface,
-                shadowElevation = 6.dp,
-                tonalElevation = 1.dp,
-                modifier = Modifier.size(88.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_daraei_pwa_mark),
-                        contentDescription = stringResource(R.string.daraei_logo_desc),
-                        modifier = Modifier.size(54.dp),
-                    )
-                }
-            }
-
-            Text(
-                text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.headlineMedium,
-                color = InkDark,
-            )
-
-            CircularProgressIndicator(
-                color = EmeraldBright,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(28.dp),
-            )
-
-            Text(
-                text = stringResource(R.string.loading_daraei),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
 
 @Composable
 private fun ConnectionErrorScreen(

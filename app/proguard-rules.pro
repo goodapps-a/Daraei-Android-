@@ -1,7 +1,7 @@
 # ProGuard rules for Daraei (دارایی من)
 
-# Preserve WebView JavaScript bridge methods
--keepclassmembers class com.example.bridge.DaraeiJsBridge {
+# Preserve all WebView JavaScript bridge methods (main bridge + local CoinSplash bridge)
+-keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="daraei_splash_bg">#000000</color>
+    <color name="daraei_accent">#34D399</color>
+    <color name="widget_preview_bg">#16181D</color>
+    <color name="widget_preview_surface">#1F232B</color>
+    <color name="widget_preview_divider">#2A2E37</color>
+    <color name="widget_preview_text_primary">#F8FAFC</color>
+    <color name="widget_preview_text_secondary">#94A3B8</color>
+</resources>

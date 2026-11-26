@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">دارایی من</string>
-    <string name="loading_daraei">در حال بارگذاری…</string>
+    <string name="app_name">Daraei Man</string>
     <string name="offline_title">اتصال اینترنت برقرار نیست</string>
-    <string name="offline_subtitle">لطفاً اتصال وای‌فای یا اینترنت همراه خود را بررسی کنید و دوباره تلاش کنید.</string>
+    <string name="offline_subtitle">اطلاعات ذخیره‌شده‌ای روی دستگاه موجود نیست. لطفاً اینترنت خود را بررسی کنید و دوباره تلاش کنید.</string>
+    <string name="offline_cached_banner">حالت آفلاین — نمایش آخرین اطلاعات ذخیره‌شده</string>
     <string name="retry_button">تلاش مجدد</string>
     <string name="open_in_browser">باز کردن در مرورگر</string>
     <string name="error_page_title">خطا در بارگذاری صفحه</string>
@@ -13,22 +13,65 @@
     <string name="download_failed">خطا در شروع دانلود فایل.</string>
     <string name="google_login_opening">در حال باز کردن ورود با گوگل در مرورگر امن…</string>
     <string name="offline_icon_desc">آیکون قطع بودن اینترنت</string>
-    <string name="daraei_logo_desc">لوگوی دارایی من</string>
+    <string name="daraei_logo_desc">لوگوی Daraei Man</string>
     <string name="cd_refresh_button">تازه‌سازی</string>
 
     <!-- Native Glance Widgets -->
-    <string name="widget_watchlist_label">واچ‌لیست دارایی من</string>
-    <string name="widget_watchlist_desc">نمایش قیمت لحظه‌ای و درصد تغییر دارایی‌های بازار در صفحه اصلی</string>
+    <string name="widget_featured_label">ارزهای منتخب</string>
+    <string name="widget_featured_desc">نمایش قیمت لحظه‌ای و درصد تغییر ارزهای منتخب داشبورد</string>
+
     <string name="widget_portfolio_label">سبد دارایی من</string>
-    <string name="widget_portfolio_desc">نمایش سود و زیان کل و فهرست دارایی‌های خریداری‌شده در صفحه اصلی</string>
+    <string name="widget_portfolio_desc">نمایش ارزش کل، سود و زیان پرتفوی و دارایی‌های خریداری‌شده</string>
+
+    <string name="widget_single_asset_label">تک ارز</string>
+    <string name="widget_single_asset_desc">نمایش قیمت لحظه‌ای، نمودار و درصد تغییر یک ارز به انتخاب شما</string>
+
+    <string name="widget_custom_watchlist_label">ارزهای دلخواه</string>
+    <string name="widget_custom_watchlist_desc">انتخاب دلخواه چند ارز و نمایش قیمت لحظه‌ای آن‌ها در صفحه اصلی</string>
+
+    <!-- Widget UI copy -->
     <string name="widget_offline_badge">آفلاین</string>
     <string name="widget_last_update_prefix">بروزرسانی:</string>
     <string name="widget_never_updated">همگام‌سازی نشده</string>
     <string name="widget_open_to_sync">برای همگام‌سازی قیمت‌های واقعی، برنامه را باز کنید</string>
     <string name="widget_please_login">برای مشاهده سبد دارایی، وارد حساب کاربری شوید</string>
     <string name="widget_empty_portfolio">هنوز دارایی ثبت‌شده‌ای همگام‌سازی نشده است</string>
-    <string name="widget_total_pnl_label">سود / زیان کل سبد</string>
-    <string name="widget_privacy_hidden">حالت محرمانه فعال است</string>
+    <string name="widget_portfolio_header">پرتفوی</string>
+    <string name="widget_privacy_hidden">حالت محرمانه</string>
+    <string name="widget_select_asset_prompt">برای انتخاب ارز، روی ویجت بزنید</string>
+    <string name="widget_select_custom_prompt">برای انتخاب ارزهای دلخواه، ویجت را تنظیم کنید</string>
     <string name="unit_toman">تومان</string>
     <string name="unit_rial">ریال</string>
+    <string name="unit_toman_short">T</string>
+    <string name="unit_rial_short">R</string>
+
+    <!-- Widget Theme Picker -->
+    <string name="widget_theme_section_title">ظاهر ویجت را انتخاب کنید</string>
+    <string name="widget_theme_system">هماهنگ با گوشی</string>
+    <string name="widget_theme_light">لایت مود (روشن)</string>
+    <string name="widget_theme_dark">دارک مود (تیره)</string>
+    <string name="widget_theme_glass">شیشه‌ای (Liquid Glass)</string>
+
+    <!-- Widget Config Screens -->
+    <string name="config_featured_title">تنظیم ظاهر ارزهای منتخب</string>
+    <string name="config_portfolio_title">تنظیم ظاهر سبد دارایی من</string>
+    <string name="config_single_title">تنظیم ویجت تک ارز</string>
+    <string name="config_custom_title">تنظیم ویجت ارزهای دلخواه</string>
+    <string name="config_search_hint">جستجوی نام یا نماد ارز…</string>
+    <string name="config_confirm_button">ذخیره و افزودن ویجت</string>
+    <string name="config_selected_count">%1$d ارز انتخاب شده</string>
+    <string name="config_no_assets_title">لیست ارزها در دسترس نیست</string>
+    <string name="config_no_assets_subtitle">اتصال اینترنت برای دریافت لیست ارزها برقرار نیست. می‌توانید ظاهر ویجت را ذخیره کنید تا به محض اتصال اینترنت، قیمت‌ها نمایش داده شوند.</string>
+    <string name="config_add_anyway_button">ذخیره و افزودن ویجت</string>
+    <string name="config_cancel_button">انصراف</string>
+
+    <!-- Widget Preview Labels (shown ONLY in Android Widget Picker) -->
+    <string name="preview_portfolio_title">Portfolio</string>
+    <string name="preview_usd_name">دلار آمریکا</string>
+    <string name="preview_gold_name">طلای ۱۸ عیار</string>
+    <string name="preview_usdt_name">تتر</string>
+    <string name="preview_btc_name">بیت‌کوین</string>
+    <string name="preview_eur_name">یورو</string>
+    <string name="preview_gbp_name">پوند انگلیس</string>
+    <string name="preview_sol_name">سولانا</string>
 </resources>

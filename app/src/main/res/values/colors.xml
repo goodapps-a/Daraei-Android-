@@ -2,4 +2,9 @@
 <resources>
     <color name="daraei_splash_bg">#FFFFFF</color>
     <color name="daraei_accent">#10B981</color>
+    <color name="widget_preview_bg">#FFFFFF</color>
+    <color name="widget_preview_surface">#F3F4F6</color>
+    <color name="widget_preview_divider">#E5E7EB</color>
+    <color name="widget_preview_text_primary">#111827</color>
+    <color name="widget_preview_text_secondary">#6B7280</color>
 </resources>
