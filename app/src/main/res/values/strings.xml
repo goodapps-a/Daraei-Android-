@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">دارایی من</string>
-    <string name="loading_daraei">در حال بارگذاری دارایی من…</string>
+    <string name="loading_daraei">در حال بارگذاری…</string>
     <string name="offline_title">اتصال اینترنت برقرار نیست</string>
     <string name="offline_subtitle">لطفاً اتصال وای‌فای یا اینترنت همراه خود را بررسی کنید و دوباره تلاش کنید.</string>
     <string name="retry_button">تلاش مجدد</string>
@@ -12,8 +12,23 @@
     <string name="download_started">دانلود فایل آغاز شد…</string>
     <string name="download_failed">خطا در شروع دانلود فایل.</string>
     <string name="google_login_opening">در حال باز کردن ورود با گوگل در مرورگر امن…</string>
-    <string name="pull_to_refresh_desc">برای تازه‌سازی به پایین بکشید</string>
     <string name="offline_icon_desc">آیکون قطع بودن اینترنت</string>
     <string name="daraei_logo_desc">لوگوی دارایی من</string>
-    <string name="cd_refresh_button">تازه‌سازی صفحه</string>
+    <string name="cd_refresh_button">تازه‌سازی</string>
+
+    <!-- Native Glance Widgets -->
+    <string name="widget_watchlist_label">واچ‌لیست دارایی من</string>
+    <string name="widget_watchlist_desc">نمایش قیمت لحظه‌ای و درصد تغییر دارایی‌های بازار در صفحه اصلی</string>
+    <string name="widget_portfolio_label">سبد دارایی من</string>
+    <string name="widget_portfolio_desc">نمایش سود و زیان کل و فهرست دارایی‌های خریداری‌شده در صفحه اصلی</string>
+    <string name="widget_offline_badge">آفلاین</string>
+    <string name="widget_last_update_prefix">بروزرسانی:</string>
+    <string name="widget_never_updated">همگام‌سازی نشده</string>
+    <string name="widget_open_to_sync">برای همگام‌سازی قیمت‌های واقعی، برنامه را باز کنید</string>
+    <string name="widget_please_login">برای مشاهده سبد دارایی، وارد حساب کاربری شوید</string>
+    <string name="widget_empty_portfolio">هنوز دارایی ثبت‌شده‌ای همگام‌سازی نشده است</string>
+    <string name="widget_total_pnl_label">سود / زیان کل سبد</string>
+    <string name="widget_privacy_hidden">حالت محرمانه فعال است</string>
+    <string name="unit_toman">تومان</string>
+    <string name="unit_rial">ریال</string>
 </resources>

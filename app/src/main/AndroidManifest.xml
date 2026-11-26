@@ -49,6 +49,32 @@
                 <data android:scheme="daraei" />
             </intent-filter>
         </activity>
+
+        <!-- Widget A: Watchlist (بازارها / واچ‌لیست) -->
+        <receiver
+            android:name=".widget.ui.WatchlistWidgetReceiver"
+            android:exported="false"
+            android:label="@string/widget_watchlist_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/watchlist_widget_info" />
+        </receiver>
+
+        <!-- Widget B: Portfolio (سبد دارایی من) -->
+        <receiver
+            android:name=".widget.ui.PortfolioWidgetReceiver"
+            android:exported="false"
+            android:label="@string/widget_portfolio_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/portfolio_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

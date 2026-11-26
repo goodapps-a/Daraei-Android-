@@ -3,9 +3,11 @@ package com.example.config
 import java.net.URI
 
 /**
- * Single configuration entry point for the Daraei (دارایی من) Android shell and future widgets.
+ * Single configuration entry point for the Daraei (دارایی من) Android shell and native widgets.
  *
  * To move to a custom domain later, only update [BASE_URL] here.
+ * To connect WorkManager background widget sync to your Cloudflare Worker routes, paste your
+ * exact endpoints from src/worker.js into [WATCHLIST_ENDPOINT] and [PORTFOLIO_ENDPOINT].
  */
 object DaraeiConfig {
     /**
@@ -14,10 +16,33 @@ object DaraeiConfig {
     const val BASE_URL: String = "https://darayi.clearworks.workers.dev/"
 
     /**
+     * Relative API paths from your Cloudflare Worker (src/worker.js).
+     * Intentionally left empty until exact routes are provided — never guessed.
+     */
+    const val WATCHLIST_ENDPOINT: String = ""
+    const val PORTFOLIO_ENDPOINT: String = ""
+
+    /**
+     * PWA page routes opened when tapping each home screen widget.
+     * Update if your PWA uses specific hash/path routes for Watchlist vs Portfolio.
+     */
+    const val WATCHLIST_PAGE_PATH: String = "/"
+    const val PORTFOLIO_PAGE_PATH: String = "/"
+
+    /**
      * Custom URI scheme used for opening specific PWA paths from widgets or OAuth callbacks.
-     * Example: daraei://open?path=/portfolio
      */
     const val DEEP_LINK_SCHEME: String = "daraei"
+
+    /**
+     * Name of the JavaScript bridge object exposed to the trusted PWA origin (window.DaraeiAndroid).
+     */
+    const val JS_BRIDGE_NAME: String = "DaraeiAndroid"
+
+    /**
+     * Periodic WorkManager refresh interval for home screen widgets (in minutes, min 15).
+     */
+    const val WIDGET_SYNC_INTERVAL_MINUTES: Long = 20L
 
     /**
      * Primary trusted host parsed from [BASE_URL].
@@ -25,10 +50,17 @@ object DaraeiConfig {
     val primaryHost: String = URI(BASE_URL).host.lowercase()
 
     /**
-     * Additional trusted hosts allowed to stay inside the WebView (if you ever add a custom domain
-     * alongside workers.dev during migration).
+     * Additional trusted hosts allowed to stay inside the WebView.
      */
     val allowedHosts: Set<String> = setOf(primaryHost)
+
+    fun isTrustedOriginUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        if (parsed.scheme?.lowercase() != "https") return false
+        val host = parsed.host?.lowercase() ?: return false
+        return host in allowedHosts
+    }
 
     /**
      * Resolves a relative path (e.g. "/portfolio") or deep link URI into a safe, same-origin
@@ -38,7 +70,6 @@ object DaraeiConfig {
         if (rawTarget.isNullOrBlank()) return BASE_URL
         val trimmed = rawTarget.trim()
 
-        // Relative path such as "/portfolio" or "watchlist"
         if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
             return BASE_URL.trimEnd('/') + trimmed
         }
@@ -46,7 +77,6 @@ object DaraeiConfig {
         val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return BASE_URL
         val scheme = parsed.scheme?.lowercase()
 
-        // Custom app deep link: daraei://open?path=/portfolio or daraei://portfolio
         if (scheme == DEEP_LINK_SCHEME) {
             val pathParam = extractQueryParam(parsed.rawQuery, "path")
             if (!pathParam.isNullOrBlank() && pathParam.startsWith("/") && !pathParam.startsWith("//")) {
@@ -62,7 +92,6 @@ object DaraeiConfig {
             return BASE_URL
         }
 
-        // Full HTTPS URL matching our trusted host allowlist
         if (scheme == "https") {
             val host = parsed.host?.lowercase() ?: return BASE_URL
             if (host in allowedHosts) {

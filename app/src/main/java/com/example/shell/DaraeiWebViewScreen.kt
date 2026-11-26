@@ -6,7 +6,9 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Message
 import android.view.View
@@ -73,7 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -82,18 +84,21 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.example.R
+import com.example.bridge.DaraeiJsBridge
 import com.example.config.DaraeiConfig
-import com.example.ui.theme.EmeraldDeep
-import com.example.ui.theme.GoldAccent
+import com.example.ui.theme.EmeraldBright
+import com.example.ui.theme.InkDark
+import com.example.ui.theme.IvorySurface
+import com.example.widget.worker.DaraeiWidgetSyncWorker
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun DaraeiWebViewScreen(
     targetUrl: String,
+    pwaBackgroundColor: Color,
+    onPwaThemeDetected: (bgColorHex: String, isDark: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -103,13 +108,18 @@ fun DaraeiWebViewScreen(
     )
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var swipeRefreshRef by remember { mutableStateOf<SwipeRefreshLayout?>(null) }
+    var currentPageUrl by remember { mutableStateOf<String?>(targetUrl) }
     var canGoBack by remember { mutableStateOf(false) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
     var hasCompletedInitialLoad by remember { mutableStateOf(false) }
     var hasMainFrameError by remember { mutableStateOf(false) }
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    // Ensure background widget sync is registered once the app runs
+    LaunchedEffect(Unit) {
+        DaraeiWidgetSyncWorker.schedulePeriodicSync(context)
+    }
 
     // Zero-permission SAF file picker for any <input type="file"> inside the PWA (Play Policy compliant)
     val multipleFilePicker = rememberLauncherForActivityResult(
@@ -141,6 +151,11 @@ fun DaraeiWebViewScreen(
         }
     }
 
+    // Sync WebView backing color whenever the PWA switches between Light and Dark mode
+    LaunchedEffect(pwaBackgroundColor) {
+        webViewRef?.setBackgroundColor(pwaBackgroundColor.toArgb())
+    }
+
     // Automatically recover when internet connection returns after an offline error
     LaunchedEffect(isOnline) {
         if (isOnline && hasMainFrameError) {
@@ -162,36 +177,49 @@ fun DaraeiWebViewScreen(
             pendingFileChooserCallback = null
             CookieManager.getInstance().flush()
             webViewRef?.apply {
+                removeJavascriptInterface(DaraeiConfig.JS_BRIDGE_NAME)
                 stopLoading()
                 destroy()
             }
             webViewRef = null
-            swipeRefreshRef = null
         }
     }
 
-    val toolbarColor = EmeraldDeep.toArgb()
+    val customTabToolbarColor = pwaBackgroundColor.toArgb()
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(pwaBackgroundColor)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
+        // WebView sits directly inside AndroidView (no SwipeRefreshLayout) so the PWA's own
+        // pull-to-refresh gesture and custom animation work smoothly without ghosting or clipping.
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("daraei_webview_container"),
             factory = { ctx ->
-                val webView = WebView(ctx).apply {
+                WebView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    // Keep opaque light backdrop so translucent headers/cards never show black
+                    // ghost trails or dark corners while scrolling.
+                    setBackgroundColor(AndroidColor.WHITE)
                     overScrollMode = View.OVER_SCROLL_NEVER
 
                     configureDaraeiWebViewSettings(this)
+
+                    val jsBridge = DaraeiJsBridge(
+                        context = ctx,
+                        currentTrustedUrlProvider = { currentPageUrl },
+                        onThemeUpdate = { bgHex, isDark ->
+                            onPwaThemeDetected(bgHex, isDark)
+                        },
+                    )
+                    addJavascriptInterface(jsBridge, DaraeiConfig.JS_BRIDGE_NAME)
 
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
@@ -207,11 +235,11 @@ fun DaraeiWebViewScreen(
                                         ctx.getString(R.string.google_login_opening),
                                         Toast.LENGTH_SHORT,
                                     ).show()
-                                    openInCustomTab(ctx, action.url, toolbarColor)
+                                    openInCustomTab(ctx, action.url, customTabToolbarColor)
                                     true
                                 }
                                 is NavigationAction.OpenExternalInCustomTab -> {
-                                    openInCustomTab(ctx, action.url, toolbarColor)
+                                    openInCustomTab(ctx, action.url, customTabToolbarColor)
                                     true
                                 }
                                 is NavigationAction.OpenSystemIntent -> {
@@ -224,6 +252,7 @@ fun DaraeiWebViewScreen(
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             super.onPageStarted(view, url, favicon)
+                            currentPageUrl = url
                             isLoading = true
                             hasMainFrameError = false
                             canGoBack = view?.canGoBack() == true
@@ -231,11 +260,14 @@ fun DaraeiWebViewScreen(
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
+                            currentPageUrl = url
                             isLoading = false
                             hasCompletedInitialLoad = true
-                            swipeRefreshRef?.isRefreshing = false
                             canGoBack = view?.canGoBack() == true
                             CookieManager.getInstance().flush()
+                            if (DaraeiConfig.isTrustedOriginUrl(url)) {
+                                view?.evaluateJavascript(THEME_OBSERVER_JS, null)
+                            }
                         }
 
                         override fun onReceivedError(
@@ -248,7 +280,6 @@ fun DaraeiWebViewScreen(
                                 isLoading = false
                                 hasCompletedInitialLoad = true
                                 hasMainFrameError = true
-                                swipeRefreshRef?.isRefreshing = false
                             }
                         }
                     }
@@ -258,7 +289,6 @@ fun DaraeiWebViewScreen(
                             loadProgress = newProgress
                             if (newProgress >= 100) {
                                 isLoading = false
-                                swipeRefreshRef?.isRefreshing = false
                             }
                         }
 
@@ -289,7 +319,6 @@ fun DaraeiWebViewScreen(
                             }
                         }
 
-                        // Support target="_blank" links cleanly without breaking WebView state
                         override fun onCreateWindow(
                             view: WebView?,
                             isDialog: Boolean,
@@ -301,9 +330,9 @@ fun DaraeiWebViewScreen(
                                 when (val action = WebViewNavigationPolicy.decide(hitUrl)) {
                                     NavigationAction.LoadInWebView -> view.loadUrl(hitUrl)
                                     is NavigationAction.OpenOAuthInCustomTab ->
-                                        openInCustomTab(ctx, action.url, toolbarColor)
+                                        openInCustomTab(ctx, action.url, customTabToolbarColor)
                                     is NavigationAction.OpenExternalInCustomTab ->
-                                        openInCustomTab(ctx, action.url, toolbarColor)
+                                        openInCustomTab(ctx, action.url, customTabToolbarColor)
                                     is NavigationAction.OpenSystemIntent ->
                                         openSystemIntent(ctx, action.url)
                                     NavigationAction.Block -> Unit
@@ -320,37 +349,12 @@ fun DaraeiWebViewScreen(
                             userAgent = userAgent,
                             contentDisposition = contentDisposition,
                             mimetype = mimetype,
-                            toolbarColor = toolbarColor,
+                            toolbarColor = customTabToolbarColor,
                         )
                     }
 
+                    webViewRef = this
                     loadUrl(targetUrl)
-                }
-
-                webViewRef = webView
-
-                SwipeRefreshLayout(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    setColorSchemeColors(
-                        ContextCompat.getColor(ctx, R.color.daraei_splash_bg),
-                        ContextCompat.getColor(ctx, R.color.daraei_gold),
-                    )
-                    // Only trigger pull-to-refresh when the WebView is scrolled to the very top
-                    setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
-                    setOnRefreshListener {
-                        if (networkMonitor.isCurrentlyOnline()) {
-                            hasMainFrameError = false
-                            webView.reload()
-                        } else {
-                            isRefreshing = false
-                            hasMainFrameError = true
-                        }
-                    }
-                    addView(webView)
-                    swipeRefreshRef = this
                 }
             },
         )
@@ -366,14 +370,14 @@ fun DaraeiWebViewScreen(
                 progress = { (loadProgress / 100f).coerceIn(0.05f, 1f) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(3.dp)
+                    .height(2.5.dp)
                     .testTag("webview_progress_bar"),
-                color = GoldAccent,
-                trackColor = EmeraldDeep.copy(alpha = 0.2f),
+                color = EmeraldBright,
+                trackColor = Color.Transparent,
             )
         }
 
-        // Branded initial splash veil while the PWA performs its first load
+        // Crisp PWA-matched light splash overlay until the first frame finishes loading
         AnimatedVisibility(
             visible = !hasCompletedInitialLoad && isOnline && !hasMainFrameError,
             enter = fadeIn(),
@@ -404,7 +408,7 @@ fun DaraeiWebViewScreen(
                     }
                 },
                 onOpenBrowser = {
-                    openInCustomTab(context, DaraeiConfig.BASE_URL, toolbarColor)
+                    openInCustomTab(context, DaraeiConfig.BASE_URL, customTabToolbarColor)
                 },
             )
         }
@@ -434,51 +438,103 @@ private fun configureDaraeiWebViewSettings(webView: WebView) {
         allowContentAccess = true
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         mediaPlaybackRequiresUserGesture = true
+        // Prevent Android Dark Mode from forcibly inverting the PWA's own Light Mode CSS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            isAlgorithmicDarkeningAllowed = false
+        }
     }
 }
+
+/**
+ * Read-only observer injected strictly on the trusted Daraei origin to keep Android's status bar,
+ * navigation bar, and WebView backdrop aligned with the PWA's active Light/Dark theme.
+ */
+private const val THEME_OBSERVER_JS = """
+(function() {
+  if (window.__daraeiThemeHookInstalled) return;
+  window.__daraeiThemeHookInstalled = true;
+  function parseRgb(str) {
+    var m = str && str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+    if (!m) return null;
+    if (m[4] !== undefined && parseFloat(m[4]) === 0) return null;
+    return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+  }
+  function toHex(rgb) {
+    return '#' + rgb.map(function(c) {
+      return ('0' + Math.max(0, Math.min(255, c)).toString(16)).slice(-2);
+    }).join('');
+  }
+  function syncTheme() {
+    try {
+      var bodyBg = parseRgb(getComputedStyle(document.body).backgroundColor);
+      var htmlBg = parseRgb(getComputedStyle(document.documentElement).backgroundColor);
+      var rgb = bodyBg || htmlBg || [255, 255, 255];
+      var luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+      var hasDarkClass = document.documentElement.classList.contains('dark') ||
+                         document.body.classList.contains('dark') ||
+                         document.documentElement.getAttribute('data-theme') === 'dark';
+      var isDark = hasDarkClass || luminance < 0.45;
+      var hex = toHex(rgb);
+      if (window.DaraeiAndroid && typeof window.DaraeiAndroid.onThemeChanged === 'function') {
+        window.DaraeiAndroid.onThemeChanged(hex, isDark);
+      }
+    } catch (e) {}
+  }
+  syncTheme();
+  var obs = new MutationObserver(syncTheme);
+  obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+  if (document.body) {
+    obs.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+  }
+})();
+"""
 
 @Composable
 private fun InitialLoadingOverlay() {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        EmeraldDeep,
-                        EmeraldDeep.copy(alpha = 0.94f),
-                    ),
-                ),
-            )
+            .background(IvorySurface)
             .testTag("initial_loading_overlay"),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
             modifier = Modifier.padding(32.dp),
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.ic_daraei_foreground_1795720911064),
-                contentDescription = stringResource(R.string.daraei_logo_desc),
-                modifier = Modifier
-                    .size(96.dp)
-                    .clip(RoundedCornerShape(24.dp)),
-            )
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = IvorySurface,
+                shadowElevation = 6.dp,
+                tonalElevation = 1.dp,
+                modifier = Modifier.size(88.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_daraei_pwa_mark),
+                        contentDescription = stringResource(R.string.daraei_logo_desc),
+                        modifier = Modifier.size(54.dp),
+                    )
+                }
+            }
+
             Text(
                 text = stringResource(R.string.app_name),
                 style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onPrimary,
+                color = InkDark,
             )
+
             CircularProgressIndicator(
-                color = GoldAccent,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(32.dp),
+                color = EmeraldBright,
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(28.dp),
             )
+
             Text(
                 text = stringResource(R.string.loading_daraei),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -643,7 +699,6 @@ private fun handleFileDownload(
     val parsed = Uri.parse(url)
     val scheme = parsed.scheme?.lowercase()
     if (scheme != "https" && scheme != "http") {
-        // Blob/data exports or custom links fall back cleanly
         Toast.makeText(context, context.getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
         return
     }
