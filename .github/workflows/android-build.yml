@@ -52,11 +52,21 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+      - name: Check release signing secrets
+        id: check_release_secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "has_release_secrets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release_secrets=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Signed Release APK & AAB (optional — runs only when secrets are set)
-        if: >-
-          ${{ secrets.KEYSTORE_BASE64 != '' &&
-              secrets.STORE_PASSWORD != '' &&
-              secrets.KEY_PASSWORD != '' }}
+        if: steps.check_release_secrets.outputs.has_release_secrets == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -68,10 +78,7 @@ jobs:
           gradle :app:assembleRelease :app:bundleRelease --stacktrace
 
       - name: Upload Signed Release APK & AAB artifacts
-        if: >-
-          ${{ secrets.KEYSTORE_BASE64 != '' &&
-              secrets.STORE_PASSWORD != '' &&
-              secrets.KEY_PASSWORD != '' }}
+        if: steps.check_release_secrets.outputs.has_release_secrets == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: daraei-release-artifacts
