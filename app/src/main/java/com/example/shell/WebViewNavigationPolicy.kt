@@ -1,0 +1,84 @@
+package com.example.shell
+
+import com.example.config.DaraeiConfig
+import java.net.URI
+
+/**
+ * Pure URL routing decision for every link or redirect triggered inside the Daraei WebView.
+ */
+sealed interface NavigationAction {
+    /** Load normally inside the Daraei WebView. */
+    data object LoadInWebView : NavigationAction
+
+    /**
+     * Open in Chrome Custom Tabs for OAuth providers (e.g., Google Sign-In) because Google blocks
+     * OAuth inside embedded WebViews (403 disallowed_useragent).
+     */
+    data class OpenOAuthInCustomTab(val url: String) : NavigationAction
+
+    /** Open external web pages in Chrome Custom Tabs / default browser. */
+    data class OpenExternalInCustomTab(val url: String) : NavigationAction
+
+    /** Open safe device schemes such as mailto:, tel:, sms:. */
+    data class OpenSystemIntent(val url: String) : NavigationAction
+
+    /** Block unsafe or unsupported schemes (javascript:, file:, data:, etc.). */
+    data object Block : NavigationAction
+}
+
+object WebViewNavigationPolicy {
+
+    private val oauthHosts = setOf(
+        "accounts.google.com",
+        "accounts.youtube.com",
+        "oauth2.googleapis.com",
+        "appleid.apple.com",
+    )
+
+    private val safeSystemSchemes = setOf("mailto", "tel", "sms")
+
+    fun decide(
+        url: String?,
+        allowedHosts: Set<String> = DaraeiConfig.allowedHosts,
+    ): NavigationAction {
+        if (url.isNullOrBlank()) return NavigationAction.Block
+        val trimmed = url.trim()
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return NavigationAction.Block
+        val scheme = parsed.scheme?.lowercase() ?: return NavigationAction.Block
+
+        if (scheme in safeSystemSchemes) {
+            return NavigationAction.OpenSystemIntent(trimmed)
+        }
+
+        if (scheme != "https" && scheme != "http") {
+            return NavigationAction.Block
+        }
+
+        val host = parsed.host?.lowercase() ?: return NavigationAction.Block
+
+        // Keep trusted Daraei HTTPS pages inside the WebView
+        if (scheme == "https" && isAllowedHost(host, allowedHosts)) {
+            return NavigationAction.LoadInWebView
+        }
+
+        // Route Google / third-party OAuth pages through Chrome Custom Tabs
+        if (scheme == "https" && isOAuthHost(host)) {
+            return NavigationAction.OpenOAuthInCustomTab(trimmed)
+        }
+
+        // All other external links open cleanly in Custom Tabs
+        return NavigationAction.OpenExternalInCustomTab(trimmed)
+    }
+
+    private fun isAllowedHost(host: String, allowedHosts: Set<String>): Boolean {
+        return allowedHosts.any { allowed ->
+            host == allowed || host.endsWith(".$allowed")
+        }
+    }
+
+    private fun isOAuthHost(host: String): Boolean {
+        return oauthHosts.any { oauthHost ->
+            host == oauthHost || host.endsWith(".$oauthHost")
+        }
+    }
+}

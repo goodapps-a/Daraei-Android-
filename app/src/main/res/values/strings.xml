@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">دارایی من</string>
+    <string name="loading_daraei">در حال بارگذاری دارایی من…</string>
+    <string name="offline_title">اتصال اینترنت برقرار نیست</string>
+    <string name="offline_subtitle">لطفاً اتصال وای‌فای یا اینترنت همراه خود را بررسی کنید و دوباره تلاش کنید.</string>
+    <string name="retry_button">تلاش مجدد</string>
+    <string name="open_in_browser">باز کردن در مرورگر</string>
+    <string name="error_page_title">خطا در بارگذاری صفحه</string>
+    <string name="error_page_subtitle">در حال حاضر امکان برقراری ارتباط با سرور دارایی من وجود ندارد.</string>
+    <string name="external_link_error">برنامه‌ای برای باز کردن این لینک روی دستگاه پیدا نشد.</string>
+    <string name="download_started">دانلود فایل آغاز شد…</string>
+    <string name="download_failed">خطا در شروع دانلود فایل.</string>
+    <string name="google_login_opening">در حال باز کردن ورود با گوگل در مرورگر امن…</string>
+    <string name="pull_to_refresh_desc">برای تازه‌سازی به پایین بکشید</string>
+    <string name="offline_icon_desc">آیکون قطع بودن اینترنت</string>
+    <string name="daraei_logo_desc">لوگوی دارایی من</string>
+    <string name="cd_refresh_button">تازه‌سازی صفحه</string>
+</resources>
