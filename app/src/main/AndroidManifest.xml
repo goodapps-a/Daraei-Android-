@@ -61,7 +61,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:host="darayi.clearworks.workers.dev"
-                    android:pathPrefix="/auth/app-callback"
+                    android:path="/auth/app-callback"
                     android:scheme="https" />
             </intent-filter>
         </activity>

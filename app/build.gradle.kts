@@ -16,7 +16,7 @@ android {
     applicationId = "com.aistudio.daraei.k7m2px"
     minSdk = 24
     targetSdk = 36
-    versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 2
+    versionCode = System.getenv("VERSION_CODE")?.toIntOrNull()?.takeIf { it >= 2 } ?: 2
     versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

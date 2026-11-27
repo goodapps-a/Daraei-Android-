@@ -14,6 +14,9 @@
     <string name="google_login_opening">در حال باز کردن ورود با گوگل در مرورگر امن…</string>
     <string name="auth_error_denied">ورود با گوگل لغو شد.</string>
     <string name="auth_error_state">نشست امنیتی ورود منقضی شد. لطفاً دوباره تلاش کنید.</string>
+    <string name="auth_error_expired">کد یک‌بارمصرف ورود منقضی یا قبلاً استفاده شده است. لطفاً دوباره وارد شوید.</string>
+    <string name="auth_error_rate_limited">تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.</string>
+    <string name="auth_error_network">ارتباط با سرور برای تکمیل ورود برقرار نشد. اینترنت خود را بررسی کنید.</string>
     <string name="auth_error_generic">ورود با گوگل انجام نشد. لطفاً دوباره تلاش کنید.</string>
     <string name="offline_icon_desc">آیکون قطع بودن اینترنت</string>
     <string name="daraei_logo_desc">لوگوی Daraei Man</string>

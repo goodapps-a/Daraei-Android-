@@ -39,6 +39,15 @@ sealed interface UserDataFetchResult {
     data object NetworkError : UserDataFetchResult
 }
 
+sealed interface AppAuthExchangeResult {
+    data class Success(val token: String) : AppAuthExchangeResult
+    data object ExpiredOrReused : AppAuthExchangeResult
+    data object InvalidCode : AppAuthExchangeResult
+    data object RateLimited : AppAuthExchangeResult
+    data object NetworkError : AppAuthExchangeResult
+    data class ServerError(val code: Int) : AppAuthExchangeResult
+}
+
 interface DaraeiBackendEndpoints {
     @GET
     suspend fun getRawJson(
@@ -50,6 +59,8 @@ interface DaraeiBackendEndpoints {
     suspend fun postRawJson(
         @Url endpointUrl: String,
         @Body body: RequestBody,
+        @Header("Cache-Control") cacheControl: String? = null,
+        @Header("X-Requested-With") requestedWith: String? = null,
     ): Response<ResponseBody>
 }
 
@@ -58,14 +69,18 @@ interface DaraeiBackendEndpoints {
  * - `GET /api/prices` -> live market prices (`items` map of 370+ real assets)
  * - `GET /api/me/data` -> authenticated user's holdings, featured list, watch list, and settings
  * - `GET /api/history?id=<id>&range=1D` -> intraday price points for Single Asset sparklines
+ * - `POST /api/auth/app/exchange` -> one-time Android auth code exchange
  */
-class DaraeiWidgetApiService {
+class DaraeiWidgetApiService(
+    private val baseUrl: String = DaraeiConfig.BASE_URL,
+    customClient: OkHttpClient? = null,
+) {
 
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    private val okHttpClient: OkHttpClient = customClient ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -76,7 +91,7 @@ class DaraeiWidgetApiService {
                     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 ${DaraeiConfig.APP_USER_AGENT_MARKER}",
                 )
                 .header("Accept", "application/json, */*")
-                .header("Referer", DaraeiConfig.BASE_URL)
+                .header("Referer", baseUrl)
                 .build()
             chain.proceed(req)
         }
@@ -84,10 +99,14 @@ class DaraeiWidgetApiService {
 
     private val endpoints: DaraeiBackendEndpoints by lazy {
         Retrofit.Builder()
-            .baseUrl(DaraeiConfig.BASE_URL)
+            .baseUrl(baseUrl)
             .client(okHttpClient)
             .build()
             .create(DaraeiBackendEndpoints::class.java)
+    }
+
+    private fun buildEndpointUrl(path: String): String {
+        return baseUrl.trimEnd('/') + if (path.startsWith("/")) path else "/$path"
     }
 
     fun isWatchlistEndpointConfigured(): Boolean = DaraeiConfig.PRICES_ENDPOINT.isNotBlank()
@@ -97,7 +116,7 @@ class DaraeiWidgetApiService {
     suspend fun fetchLivePricesResult(
         featuredIds: List<String> = DaraeiConfig.DEFAULT_FEATURED_IDS,
     ): PricesFetchResult {
-        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.PRICES_ENDPOINT)
+        val url = buildEndpointUrl(DaraeiConfig.PRICES_ENDPOINT)
         return try {
             val response = endpoints.getRawJson(url, null)
             if (!response.isSuccessful) {
@@ -123,7 +142,7 @@ class DaraeiWidgetApiService {
 
     suspend fun fetchUserDataResult(authToken: String): UserDataFetchResult {
         if (authToken.isBlank()) return UserDataFetchResult.Unauthorized
-        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.USER_DATA_ENDPOINT)
+        val url = buildEndpointUrl(DaraeiConfig.USER_DATA_ENDPOINT)
         return try {
             val response = endpoints.getRawJson(url, "Bearer $authToken")
             if (response.code() == 401) {
@@ -152,19 +171,48 @@ class DaraeiWidgetApiService {
      * Exchanges a short-lived one-time app login code received via Android Verified App Link
      * (`/auth/app-callback?code=...`) for a session Bearer token via `POST /api/auth/app/exchange`.
      */
-    suspend fun exchangeAppAuthCode(code: String): String? {
-        if (code.isBlank()) return null
-        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.AUTH_EXCHANGE_ENDPOINT)
-        return runCatching {
-            val payload = JSONObject().put("code", code).toString()
+    suspend fun exchangeAppAuthCodeResult(code: String): AppAuthExchangeResult {
+        val trimmed = code.trim()
+        if (!DaraeiConfig.isValidExchangeCode(trimmed)) {
+            return AppAuthExchangeResult.InvalidCode
+        }
+        val url = buildEndpointUrl(DaraeiConfig.AUTH_EXCHANGE_ENDPOINT)
+        return try {
+            val payload = JSONObject().put("code", trimmed).toString()
             val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
-            val response = endpoints.postRawJson(url, body)
-            if (!response.isSuccessful) return@runCatching null
-            val raw = response.body()?.string() ?: return@runCatching null
-            val json = JSONObject(raw)
+            val response = endpoints.postRawJson(
+                endpointUrl = url,
+                body = body,
+                cacheControl = "no-store",
+                requestedWith = "com.aistudio.daraei.k7m2px",
+            )
+            when (response.code()) {
+                400 -> return AppAuthExchangeResult.InvalidCode
+                401, 410 -> return AppAuthExchangeResult.ExpiredOrReused
+                429 -> return AppAuthExchangeResult.RateLimited
+            }
+            if (!response.isSuccessful) {
+                return AppAuthExchangeResult.ServerError(response.code())
+            }
+            val raw = response.body()?.string() ?: return AppAuthExchangeResult.ServerError(response.code())
+            val json = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return AppAuthExchangeResult.ServerError(response.code())
             val token = json.optString("token", "").trim()
-            token.takeIf { DaraeiConfig.isValidAuthToken(it) }
-        }.getOrNull()
+            if (DaraeiConfig.isValidAuthToken(token)) {
+                AppAuthExchangeResult.Success(token)
+            } else {
+                AppAuthExchangeResult.ServerError(response.code())
+            }
+        } catch (_: IOException) {
+            AppAuthExchangeResult.NetworkError
+        }
+    }
+
+    suspend fun exchangeAppAuthCode(code: String): String? {
+        return when (val result = exchangeAppAuthCodeResult(code)) {
+            is AppAuthExchangeResult.Success -> result.token
+            else -> null
+        }
     }
 
     suspend fun fetchAssetSparkline(assetId: String, range: String = "1D"): List<Double> {

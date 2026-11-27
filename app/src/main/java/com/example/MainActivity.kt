@@ -22,6 +22,8 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.bridge.SecureTokenStore
 import com.example.config.DaraeiConfig
+import com.example.shell.AuthCallbackCoordinator
+import com.example.shell.AuthCallbackOutcome
 import com.example.shell.DaraeiWebViewScreen
 import com.example.ui.theme.DaraeiTheme
 import com.example.widget.api.DaraeiWidgetApiService
@@ -106,32 +108,30 @@ class MainActivity : ComponentActivity() {
         CookieManager.getInstance().flush()
     }
 
+    private val authCallbackCoordinator = AuthCallbackCoordinator { code ->
+        withContext(Dispatchers.IO) {
+            DaraeiWidgetApiService().exchangeAppAuthCodeResult(code)
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         val dataUri = intent?.dataString
-        val authCallback = DaraeiConfig.parseAuthCallback(dataUri)
-        if (authCallback != null) {
+        val parsedAuth = DaraeiConfig.parseAuthCallback(dataUri)
+        if (parsedAuth != null) {
             intent?.data = null
-            activeUrl = authCallback.targetUrl
-
-            when {
-                !authCallback.token.isNullOrBlank() -> {
-                    acceptAuthenticatedToken(authCallback.token)
-                }
-                !authCallback.exchangeCode.isNullOrBlank() -> {
-                    val code = authCallback.exchangeCode
-                    lifecycleScope.launch {
-                        val exchangedToken = withContext(Dispatchers.IO) {
-                            DaraeiWidgetApiService().exchangeAppAuthCode(code)
-                        }
-                        if (!exchangedToken.isNullOrBlank()) {
-                            acceptAuthenticatedToken(exchangedToken)
-                        } else {
-                            pendingAuthError = "token"
-                        }
+            activeUrl = parsedAuth.targetUrl
+            lifecycleScope.launch {
+                when (val outcome = authCallbackCoordinator.handleCallbackUri(dataUri)) {
+                    is AuthCallbackOutcome.Authenticated -> {
+                        activeUrl = outcome.targetUrl
+                        acceptAuthenticatedToken(outcome.token)
                     }
-                }
-                !authCallback.authError.isNullOrBlank() -> {
-                    pendingAuthError = authCallback.authError
+                    is AuthCallbackOutcome.AuthFailed -> {
+                        activeUrl = outcome.targetUrl
+                        pendingAuthError = outcome.errorKey
+                    }
+                    AuthCallbackOutcome.DuplicateIgnored,
+                    AuthCallbackOutcome.NotAuthCallback -> Unit
                 }
             }
             return

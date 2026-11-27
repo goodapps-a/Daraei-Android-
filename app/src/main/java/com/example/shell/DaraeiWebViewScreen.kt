@@ -246,12 +246,15 @@ fun DaraeiWebViewScreen(
         }
     }
 
-    // Surface user-facing Persian OAuth feedback cleanly on cancel/expiry/error
+    // Surface user-facing Persian OAuth feedback cleanly on cancel/expiry/rate-limit/network/error
     LaunchedEffect(pendingAuthError) {
         val err = pendingAuthError ?: return@LaunchedEffect
         val messageRes = when (err) {
-            "denied" -> R.string.auth_error_denied
+            "denied", "cancelled", "canceled" -> R.string.auth_error_denied
             "state" -> R.string.auth_error_state
+            "expired", "used" -> R.string.auth_error_expired
+            "rate_limited" -> R.string.auth_error_rate_limited
+            "network" -> R.string.auth_error_network
             else -> R.string.auth_error_generic
         }
         Toast.makeText(context, context.getString(messageRes), Toast.LENGTH_LONG).show()

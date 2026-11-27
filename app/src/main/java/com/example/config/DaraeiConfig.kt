@@ -112,8 +112,21 @@ object DaraeiConfig {
     val allowedHosts: Set<String> = setOf(primaryHost)
 
     private val SAFE_TOKEN_REGEX = Regex("^[A-Za-z0-9._~+/=-]{16,2048}$")
-    private val SAFE_CODE_REGEX = Regex("^[A-Za-z0-9._-]{16,256}$")
-    private val ALLOWED_AUTH_ERRORS = setOf("denied", "state", "token", "claims", "invalid", "error")
+    private val SAFE_CODE_REGEX = Regex("^[A-Za-z0-9._-]{32,256}$")
+    private val ALLOWED_AUTH_ERRORS = setOf(
+        "denied",
+        "cancelled",
+        "canceled",
+        "state",
+        "expired",
+        "used",
+        "token",
+        "claims",
+        "invalid",
+        "rate_limited",
+        "network",
+        "error",
+    )
 
     fun isTrustedOriginUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
@@ -128,19 +141,22 @@ object DaraeiConfig {
         return SAFE_TOKEN_REGEX.matches(rawToken.trim())
     }
 
+    fun isValidExchangeCode(rawCode: String?): Boolean {
+        if (rawCode.isNullOrBlank()) return false
+        return SAFE_CODE_REGEX.matches(rawCode.trim())
+    }
+
     /**
-     * Parses a Google OAuth return deep link in any supported format:
-     * - Verified HTTPS App Link (recommended):
-     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?code=...`
-     *   - `https://darayi.clearworks.workers.dev/auth/app-callback#login_token=...`
+     * Parses a Google OAuth return deep link in the secure one-time-code format:
+     * - Verified HTTPS App Link (primary):
+     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?code=<256-bit-code>`
      *   - `https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied`
-     * - Custom scheme fallback:
-     *   - `daraei://auth-callback#login_token=...`
-     *   - `daraei://auth-callback?code=...`
-     *   - `daraei://auth-callback?token=...&path=/`
+     * - Custom scheme fallback (never accepts raw session tokens):
+     *   - `daraei://auth-callback?code=<256-bit-code>`
      *   - `daraei://auth-callback?auth_error=state`
-     * - Direct trusted HTTPS token link:
-     *   - `https://darayi.clearworks.workers.dev/#login_token=...`
+     *
+     * Raw `token` or `login_token` parameters in URLs are deliberately rejected so session tokens
+     * are never accepted through URLs, browser history, or hijackable custom schemes.
      */
     fun parseAuthCallback(rawUri: String?): AuthCallbackPayload? {
         if (rawUri.isNullOrBlank()) return null
@@ -149,41 +165,38 @@ object DaraeiConfig {
         val host = parsed.host?.lowercase() ?: return null
         val path = parsed.path?.lowercase().orEmpty()
 
-        val isCustomSchemeCallback = scheme == DEEP_LINK_SCHEME &&
-            (host == "auth-callback" || host == "auth" || host == "callback")
+        val isCustomSchemeCallback = scheme == DEEP_LINK_SCHEME && host == "auth-callback"
         val isHttpsAppCallbackPath = scheme == "https" && host in allowedHosts &&
-            path.startsWith(GOOGLE_AUTH_APP_CALLBACK_PATH)
-        val hasDirectHttpsAuthParam = scheme == "https" && host in allowedHosts &&
-            (extractParam(parsed.rawFragment, "login_token") != null ||
-                extractParam(parsed.rawQuery, "login_token") != null ||
-                extractParam(parsed.rawQuery, "auth_error") != null)
+            (path == GOOGLE_AUTH_APP_CALLBACK_PATH || path == "$GOOGLE_AUTH_APP_CALLBACK_PATH/")
 
-        if (!isCustomSchemeCallback && !isHttpsAppCallbackPath && !hasDirectHttpsAuthParam) {
+        if (!isCustomSchemeCallback && !isHttpsAppCallbackPath) {
             return null
         }
 
-        val rawToken = (
-            extractParam(parsed.rawFragment, "login_token")
-                ?: extractParam(parsed.rawQuery, "login_token")
-                ?: extractParam(parsed.rawQuery, "token")
-                ?: extractParam(parsed.rawFragment, "token")
-            )?.trim()
-        val validToken = rawToken?.takeIf { isValidAuthToken(it) }
+        val hasDisallowedUrlToken =
+            extractParam(parsed.rawFragment, "login_token") != null ||
+                extractParam(parsed.rawQuery, "login_token") != null ||
+                extractParam(parsed.rawQuery, "token") != null ||
+                extractParam(parsed.rawFragment, "token") != null
 
         val rawCode = (
             extractParam(parsed.rawQuery, "code")
                 ?: extractParam(parsed.rawFragment, "code")
             )?.trim()
-        val validCode = rawCode?.takeIf { SAFE_CODE_REGEX.matches(it) }
+        val validCode = rawCode?.takeIf { isValidExchangeCode(it) }
 
         val rawError = (
             extractParam(parsed.rawQuery, "auth_error")
                 ?: extractParam(parsed.rawFragment, "auth_error")
+                ?: extractParam(parsed.rawQuery, "error")
             )?.trim()?.lowercase()
-        val authError = when {
+        val normalizedError = when {
+            rawError == "cancelled" || rawError == "canceled" || rawError == "access_denied" -> "denied"
             rawError != null && rawError in ALLOWED_AUTH_ERRORS -> rawError
             rawError != null && rawError.isNotEmpty() -> "error"
-            rawToken != null && validToken == null -> "invalid"
+            hasDisallowedUrlToken && validCode == null -> "invalid"
+            rawCode != null && validCode == null -> "invalid"
+            validCode == null -> "invalid"
             else -> null
         }
 
@@ -196,10 +209,10 @@ object DaraeiConfig {
             else -> BASE_URL
         }
         return AuthCallbackPayload(
-            token = validToken,
+            token = null,
             targetUrl = safeTarget,
-            authError = authError,
-            exchangeCode = validCode,
+            authError = normalizedError,
+            exchangeCode = if (normalizedError == null) validCode else null,
         )
     }
 

@@ -58,8 +58,8 @@ object WebViewNavigationPolicy {
         val host = parsed.host?.lowercase() ?: return NavigationAction.Block
 
         // Intercept Daraei's Google OAuth start endpoint BEFORE the WebView loads it so the
-        // `oauth_state` cookie is created inside Chrome Custom Tabs and `?app=android` informs the
-        // Worker to redirect back to `daraei://auth-callback#login_token=...`.
+        // `oauth_state` cookie stays inside Chrome Custom Tabs and `?app=android` informs the
+        // Worker to complete the one-time-code Android App Link callback flow.
         if (scheme == "https" && isAllowedHost(host, allowedHosts) && isGoogleAuthStartPath(parsed.path)) {
             return NavigationAction.OpenOAuthInCustomTab(appendAndroidAppParam(trimmed))
         }
@@ -84,9 +84,22 @@ object WebViewNavigationPolicy {
     }
 
     private fun appendAndroidAppParam(url: String): String {
-        if (url.contains("app=android")) return url
-        val separator = if (url.contains("?")) "&" else "?"
-        return "${url}${separator}app=android"
+        val hashIndex = url.indexOf('#')
+        val withoutFragment = if (hashIndex >= 0) url.substring(0, hashIndex) else url
+        val fragment = if (hashIndex >= 0) url.substring(hashIndex) else ""
+
+        val queryIndex = withoutFragment.indexOf('?')
+        if (queryIndex < 0) {
+            return "$withoutFragment?app=android$fragment"
+        }
+        val base = withoutFragment.substring(0, queryIndex)
+        val rawQuery = withoutFragment.substring(queryIndex + 1)
+        val params = rawQuery.split('&').filter { it.isNotBlank() }
+        val hasAppAndroid = params.any { it.equals("app=android", ignoreCase = true) }
+        if (hasAppAndroid) return url
+
+        val filtered = params.filterNot { it.lowercase().startsWith("app=") } + "app=android"
+        return "$base?${filtered.joinToString("&")}$fragment"
     }
 
     private fun isAllowedHost(host: String, allowedHosts: Set<String>): Boolean {

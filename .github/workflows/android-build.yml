@@ -1,13 +1,22 @@
-name: Android CI Build (Daraei)
+name: Android CI Build (Daraei Man)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Optional integer VERSION_CODE (>= 2). Leave blank to auto-increment safely.'
+        required: false
+        type: string
+      version_name:
+        description: 'Optional semantic VERSION_NAME (e.g. 1.1.0). Leave blank to use default.'
+        required: false
+        type: string
 
 jobs:
   build:
-    name: Test & Build Android APK
+    name: Test & Build Android Artifacts
     runs-on: ubuntu-latest
 
     steps:
@@ -25,6 +34,43 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Resolve canonical VERSION_CODE and VERSION_NAME
+        env:
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          VAR_VERSION_CODE: ${{ vars.VERSION_CODE }}
+          VAR_VERSION_NAME: ${{ vars.VERSION_NAME }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -n "$INPUT_VERSION_CODE" ]; then
+            RESOLVED_CODE="$INPUT_VERSION_CODE"
+          elif [ -n "$VAR_VERSION_CODE" ]; then
+            RESOLVED_CODE="$VAR_VERSION_CODE"
+          else
+            # Monotonically increases with each workflow run and never downgrades below 2
+            RESOLVED_CODE=$((RUN_NUMBER + 1))
+            if [ "$RESOLVED_CODE" -lt 2 ]; then
+              RESOLVED_CODE=2
+            fi
+          fi
+
+          if ! [[ "$RESOLVED_CODE" =~ ^[0-9]+$ ]] || [ "$RESOLVED_CODE" -lt 2 ]; then
+            echo "::error::VERSION_CODE must be an integer >= 2 (got '$RESOLVED_CODE')."
+            exit 1
+          fi
+
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            RESOLVED_NAME="$INPUT_VERSION_NAME"
+          elif [ -n "$VAR_VERSION_NAME" ]; then
+            RESOLVED_NAME="$VAR_VERSION_NAME"
+          else
+            RESOLVED_NAME="1.1.0"
+          fi
+
+          echo "VERSION_CODE=$RESOLVED_CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$RESOLVED_NAME" >> "$GITHUB_ENV"
+          echo "Resolved build version: VERSION_CODE=$RESOLVED_CODE, VERSION_NAME=$RESOLVED_NAME"
+
       - name: Restore consistent debug keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -37,7 +83,7 @@ jobs:
               base64 --decode debug.keystore.base64 > debug.keystore
               echo "Restored debug.keystore from repository debug.keystore.base64."
             else
-              echo "::warning::No DEBUG_KEYSTORE_BASE64 secret or debug.keystore.base64 found. Generating an ephemeral debug keystore — this debug APK will NOT update over APKs signed with a different key."
+              echo "::warning::No DEBUG_KEYSTORE_BASE64 secret or debug.keystore.base64 found. Generating an ephemeral debug keystore — Debug APK upgrades will fail unless signed with the same key."
               keytool -genkey -v \
                 -keystore debug.keystore \
                 -storepass android \
@@ -50,7 +96,7 @@ jobs:
             fi
           fi
 
-      - name: Run unit tests
+      - name: Run unit & Robolectric tests
         run: gradle :app:testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
@@ -63,7 +109,7 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Check release signing secrets
+      - name: Check permanent release signing secrets
         id: check_release_secrets
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -74,10 +120,10 @@ jobs:
             echo "has_release_secrets=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_release_secrets=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not configured. Skipping Release APK/AAB build."
+            echo "::notice::Permanent Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not all set. Skipping Release APK & AAB build (never falling back to a temporary or debug key)."
           fi
 
-      - name: Build Signed Release APK & AAB (runs only when permanent release secrets are set)
+      - name: Build Signed Release APK & AAB (requires permanent release secrets with alias 'upload')
         if: steps.check_release_secrets.outputs.has_release_secrets == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -86,15 +132,25 @@ jobs:
         run: |
           trap 'rm -f my-upload-key.jks' EXIT
           echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+          if ! keytool -list -keystore my-upload-key.jks -alias upload -storepass "$STORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::Release keystore does not contain required key alias 'upload' (expected by app/build.gradle.kts). Recreate or rename the alias to 'upload' and update KEYSTORE_BASE64."
+            exit 1
+          fi
           export KEYSTORE_PATH="$GITHUB_WORKSPACE/my-upload-key.jks"
           gradle :app:assembleRelease :app:bundleRelease --stacktrace
 
-      - name: Upload Signed Release APK & AAB artifacts
+      - name: Upload Signed Release APK artifact
         if: steps.check_release_secrets.outputs.has_release_secrets == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: daraei-release-artifacts
-          path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/bundle/release/*.aab
+          name: daraei-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Signed Release AAB artifact
+        if: steps.check_release_secrets.outputs.has_release_secrets == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daraei-release-aab
+          path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error

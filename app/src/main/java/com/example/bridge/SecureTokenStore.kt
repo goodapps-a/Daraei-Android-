@@ -16,7 +16,10 @@ import javax.crypto.spec.GCMParameterSpec
  * Stores the Daraei auth token encrypted with an AES-256-GCM key held inside the Android Keystore,
  * alongside display preferences (Toman/Rial and Privacy mode) needed by native widgets.
  */
-class SecureTokenStore(context: Context) {
+class SecureTokenStore(
+    context: Context,
+    private val keyProvider: () -> SecretKey = ::getOrCreateAndroidKeyStoreKey,
+) {
 
     private val prefs = context.applicationContext.getSharedPreferences(
         PREFS_FILE,
@@ -60,30 +63,9 @@ class SecureTokenStore(context: Context) {
 
     fun isPrivacyModeEnabled(): Boolean = prefs.getBoolean(KEY_PRIVACY_MODE, false)
 
-    private fun getOrCreateKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
-
-        val keyGenerator = KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES,
-            ANDROID_KEYSTORE,
-        )
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
-    }
-
     private fun encrypt(plainText: String): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
         val iv = cipher.iv
         val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
         val combined = ByteArray(1 + iv.size + cipherBytes.size)
@@ -100,7 +82,7 @@ class SecureTokenStore(context: Context) {
         val iv = combined.copyOfRange(1, 1 + ivLength)
         val cipherBytes = combined.copyOfRange(1 + ivLength, combined.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.init(Cipher.DECRYPT_MODE, keyProvider(), GCMParameterSpec(GCM_TAG_BITS, iv))
         val plainBytes = cipher.doFinal(cipherBytes)
         return String(plainBytes, StandardCharsets.UTF_8)
     }
@@ -114,5 +96,26 @@ class SecureTokenStore(context: Context) {
         private const val KEY_ALIAS = "daraei_auth_token_aes_gcm_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
+
+        private fun getOrCreateAndroidKeyStoreKey(): SecretKey {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+
+            val keyGenerator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                ANDROID_KEYSTORE,
+            )
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
+        }
     }
 }

@@ -103,26 +103,28 @@ class DaraeiApiAndLedgerTest {
     }
 
     @Test
-    fun parsesHistorySparklinePointsAndLoginTokenFragment() {
+    fun parsesHistorySparklinePointsAndOneTimeCodeCallbacks() {
         val historyJson = """
             {"id":"usd","range":"1D","points":[[1795647712,293345],[1795648912,293000],[1795649512,293500]]}
         """.trimIndent()
         val points = apiService.parseHistoryPoints(historyJson)
         assertEquals(listOf(293345.0, 293000.0, 293500.0), points)
 
-        val validHttpsToken = "daraei_https_token_abcdef0123456789"
+        val validHttpsCode = "daraei_https_otc_abcdef0123456789abcdef0123456789"
         val httpsCallback = DaraeiConfig.parseAuthCallback(
-            "https://darayi.clearworks.workers.dev/#login_token=$validHttpsToken",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$validHttpsCode",
         )
         assertNotNull(httpsCallback)
-        assertEquals(validHttpsToken, httpsCallback!!.token)
+        assertEquals(validHttpsCode, httpsCallback!!.exchangeCode)
+        assertEquals(null, httpsCallback.token)
 
-        val validSchemeToken = "daraei_scheme_token_9876543210fedcba"
+        val validSchemeCode = "daraei_scheme_otc_9876543210fedcba9876543210fedcba"
         val schemeCallback = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback#login_token=$validSchemeToken",
+            "daraei://auth-callback?code=$validSchemeCode",
         )
         assertNotNull(schemeCallback)
-        assertEquals(validSchemeToken, schemeCallback!!.token)
+        assertEquals(validSchemeCode, schemeCallback!!.exchangeCode)
+        assertEquals(null, schemeCallback.token)
     }
 
     @Test
