@@ -20,9 +20,9 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import android.util.LruCache
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -63,11 +63,32 @@ object WidgetIconCache {
             .build()
     }
 
-    private val memoryCache = ConcurrentHashMap<String, Bitmap>()
-    private val renderedSiteIconCache = ConcurrentHashMap<String, Bitmap>()
+    private const val CRYPTO_MEMORY_CACHE_MAX_KB = 3 * 1024 // 3 MB bounded LRU
+    private const val SITE_ICON_CACHE_MAX_KB = 2 * 1024 // 2 MB bounded LRU
+
+    private val memoryCache = object : LruCache<String, Bitmap>(CRYPTO_MEMORY_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    private val renderedSiteIconCache = object : LruCache<String, Bitmap>(SITE_ICON_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
 
     @Volatile
     private var cachedIconUrls: Map<String, String>? = null
+
+    internal fun memoryCacheSizeKb(): Int = memoryCache.size() + renderedSiteIconCache.size()
+
+    internal fun memoryCacheMaxKb(): Int = CRYPTO_MEMORY_CACHE_MAX_KB + SITE_ICON_CACHE_MAX_KB
+
+    internal fun clearMemoryCaches() {
+        memoryCache.evictAll()
+        renderedSiteIconCache.evictAll()
+    }
 
     /**
      * Exact 38-country `COUNTRY_FLAGS` map verbatim from `src/index.html`.
@@ -174,9 +195,9 @@ object WidgetIconCache {
         // 1. Gold Bars & Gold Coins — exact site SVGs
         if (isMetalAsset(cleanId, category)) {
             val metalKey = "metal_${cleanId}_$sizePx"
-            renderedSiteIconCache[metalKey]?.let { if (!it.isRecycled) return it }
+            renderedSiteIconCache.get(metalKey)?.let { if (!it.isRecycled) return it }
             val bmp = renderMetalIconBitmap(context, cleanId, sizePx)
-            renderedSiteIconCache[metalKey] = bmp
+            renderedSiteIconCache.put(metalKey, bmp)
             return bmp
         }
 
@@ -184,10 +205,10 @@ object WidgetIconCache {
         val flagCode = resolveFlagCountryCode(cleanId, cleanSym)
         if (flagCode != null) {
             val flagKey = "flag_${flagCode}_$sizePx"
-            renderedSiteIconCache[flagKey]?.let { if (!it.isRecycled) return it }
+            renderedSiteIconCache.get(flagKey)?.let { if (!it.isRecycled) return it }
             val rendered = renderBundledFlagSvg(context, flagCode, sizePx)
             if (rendered != null) {
-                renderedSiteIconCache[flagKey] = rendered
+                renderedSiteIconCache.put(flagKey, rendered)
                 return rendered
             }
         }
@@ -204,9 +225,9 @@ object WidgetIconCache {
             .take(3)
             .uppercase()
         val fallbackKey = "fallback_${label}_$sizePx"
-        renderedSiteIconCache[fallbackKey]?.let { if (!it.isRecycled) return it }
+        renderedSiteIconCache.get(fallbackKey)?.let { if (!it.isRecycled) return it }
         val fallback = renderLetterFallbackBitmap(context, label, sizePx)
-        renderedSiteIconCache[fallbackKey] = fallback
+        renderedSiteIconCache.put(fallbackKey, fallback)
         return fallback
     }
 
@@ -222,7 +243,7 @@ object WidgetIconCache {
     ): Bitmap? {
         val candidates = buildCandidateKeys(id, symbol, name)
         for (key in candidates) {
-            memoryCache[key]?.let { if (!it.isRecycled) return it }
+            memoryCache.get(key)?.let { if (!it.isRecycled) return it }
 
             // Check bundled GitHub repo PNG in assets/widget_icons/crypto/
             val bundled = runCatching {
@@ -233,7 +254,7 @@ object WidgetIconCache {
             if (bundled != null) {
                 val circular = toCircularBitmap(bundled, ICON_SIZE_PX)
                 if (circular !== bundled) bundled.recycle()
-                memoryCache[key] = circular
+                memoryCache.put(key, circular)
                 return circular
             }
 
@@ -242,7 +263,7 @@ object WidgetIconCache {
             if (file.exists() && file.length() > 0L) {
                 val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
                 if (decoded != null) {
-                    memoryCache[key] = decoded
+                    memoryCache.put(key, decoded)
                     return decoded
                 }
             }
@@ -442,7 +463,7 @@ object WidgetIconCache {
                 circular.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
         }
-        memoryCache[key] = circular
+        memoryCache.put(key, circular)
         return circular
     }
 

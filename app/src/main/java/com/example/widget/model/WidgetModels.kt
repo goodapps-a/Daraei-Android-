@@ -69,6 +69,9 @@ data class DaraeiUserDataPayload(
     val currencyUnit: CurrencyUnit? = null,
     val privacyMode: Boolean? = null,
     val isDarkTheme: Boolean? = null,
+    val hasHoldingsField: Boolean = false,
+    val hasFeaturedField: Boolean = false,
+    val featuredCustomized: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)

@@ -15,20 +15,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import com.example.bridge.SecureTokenStore
 import com.example.config.DaraeiConfig
 import com.example.shell.DaraeiWebViewScreen
 import com.example.ui.theme.DaraeiTheme
+import com.example.widget.api.DaraeiWidgetApiService
 import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.worker.DaraeiWidgetSyncWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
     private var activeUrl by mutableStateOf(DaraeiConfig.BASE_URL)
     private var pendingAuthToken by mutableStateOf<String?>(null)
+    private var pendingAuthError by mutableStateOf<String?>(null)
     private var isPwaDarkMode by mutableStateOf(false)
     private var pwaBackgroundColor by mutableStateOf(Color.White)
 
@@ -47,7 +54,9 @@ class MainActivity : ComponentActivity() {
             Configuration.UI_MODE_NIGHT_YES
         val initialDark = WidgetSelectionStore(this).getLastPwaDarkMode() ?: systemDark
         isPwaDarkMode = initialDark
-        pwaBackgroundColor = if (initialDark) DEFAULT_DARK_BG else DEFAULT_LIGHT_BG
+        val initialBg = if (initialDark) DEFAULT_DARK_BG else DEFAULT_LIGHT_BG
+        pwaBackgroundColor = initialBg
+        window.decorView.setBackgroundColor(initialBg.toArgb())
 
         val barStyle = if (initialDark) {
             SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -63,6 +72,7 @@ class MainActivity : ComponentActivity() {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = !isPwaDarkMode
                 controller.isAppearanceLightNavigationBars = !isPwaDarkMode
+                window.decorView.setBackgroundColor(pwaBackgroundColor.toArgb())
             }
 
             DaraeiTheme(darkTheme = isPwaDarkMode) {
@@ -72,7 +82,9 @@ class MainActivity : ComponentActivity() {
                         initialDarkMode = initialDark,
                         pwaBackgroundColor = pwaBackgroundColor,
                         pendingAuthToken = pendingAuthToken,
+                        pendingAuthError = pendingAuthError,
                         onAuthTokenDelivered = { pendingAuthToken = null },
+                        onAuthErrorConsumed = { pendingAuthError = null },
                         onPwaThemeDetected = { bgHex, isDark ->
                             isPwaDarkMode = isDark
                             pwaBackgroundColor = parseSafeColor(bgHex, isDark)
@@ -98,26 +110,54 @@ class MainActivity : ComponentActivity() {
         val dataUri = intent?.dataString
         val authCallback = DaraeiConfig.parseAuthCallback(dataUri)
         if (authCallback != null) {
-            authCallback.token?.let { token ->
-                SecureTokenStore(this).saveAuthToken(token)
-                DaraeiWidgetSyncWorker.enqueueImmediateSync(this)
-                pendingAuthToken = token
-            }
-            activeUrl = authCallback.targetUrl
             intent?.data = null
+            activeUrl = authCallback.targetUrl
+
+            when {
+                !authCallback.token.isNullOrBlank() -> {
+                    acceptAuthenticatedToken(authCallback.token)
+                }
+                !authCallback.exchangeCode.isNullOrBlank() -> {
+                    val code = authCallback.exchangeCode
+                    lifecycleScope.launch {
+                        val exchangedToken = withContext(Dispatchers.IO) {
+                            DaraeiWidgetApiService().exchangeAppAuthCode(code)
+                        }
+                        if (!exchangedToken.isNullOrBlank()) {
+                            acceptAuthenticatedToken(exchangedToken)
+                        } else {
+                            pendingAuthError = "token"
+                        }
+                    }
+                }
+                !authCallback.authError.isNullOrBlank() -> {
+                    pendingAuthError = authCallback.authError
+                }
+            }
             return
         }
 
         val explicitRoute = intent?.getStringExtra(EXTRA_TARGET_PATH)
         if (!explicitRoute.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_TARGET_PATH)
             activeUrl = DaraeiConfig.resolveSafeAppUrl(explicitRoute)
             return
         }
         if (!dataUri.isNullOrBlank()) {
+            intent?.data = null
             activeUrl = DaraeiConfig.resolveSafeAppUrl(dataUri)
             return
         }
-        activeUrl = DaraeiConfig.BASE_URL
+        if (activeUrl.isBlank()) {
+            activeUrl = DaraeiConfig.BASE_URL
+        }
+    }
+
+    private fun acceptAuthenticatedToken(token: String) {
+        SecureTokenStore(this).saveAuthToken(token)
+        DaraeiWidgetSyncWorker.schedulePeriodicSync(this)
+        DaraeiWidgetSyncWorker.enqueueImmediateSync(this)
+        pendingAuthToken = token
     }
 
     private fun parseSafeColor(hex: String, isDark: Boolean): Color {

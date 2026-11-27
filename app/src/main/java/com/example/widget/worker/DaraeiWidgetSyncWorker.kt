@@ -1,6 +1,7 @@
 package com.example.widget.worker
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -12,11 +13,13 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.config.DaraeiConfig
 import com.example.widget.repository.DaraeiWidgetRepository
+import com.example.widget.repository.WidgetSyncOutcome
 import java.util.concurrent.TimeUnit
 
 /**
- * Battery-conscious WorkManager worker that updates both Daraei Glance widgets in the background
- * roughly every 20 minutes (and on-demand when the user taps manual refresh).
+ * Battery-conscious WorkManager worker that updates Daraei Glance widgets in the background
+ * roughly every 20 minutes (and on-demand when the user taps manual refresh), with honest
+ * retry/failure reporting on transient network or server errors.
  */
 class DaraeiWidgetSyncWorker(
     appContext: Context,
@@ -25,13 +28,23 @@ class DaraeiWidgetSyncWorker(
 
     override suspend fun doWork(): Result {
         val repository = DaraeiWidgetRepository(applicationContext)
-        repository.syncFromBackend()
-        return Result.success()
+        return when (repository.syncFromBackend()) {
+            WidgetSyncOutcome.Success,
+            WidgetSyncOutcome.AuthCleared -> Result.success()
+            is WidgetSyncOutcome.TransientFailure -> {
+                if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
+                    Result.retry()
+                } else {
+                    Result.failure()
+                }
+            }
+        }
     }
 
     companion object {
         private const val PERIODIC_WORK_NAME = "daraei_periodic_widget_sync"
         private const val IMMEDIATE_WORK_NAME = "daraei_immediate_widget_sync"
+        private const val MAX_RETRY_ATTEMPTS = 3
 
         fun schedulePeriodicSync(context: Context) {
             val constraints = Constraints.Builder()
@@ -44,6 +57,7 @@ class DaraeiWidgetSyncWorker(
                 TimeUnit.MINUTES,
             )
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
@@ -54,7 +68,9 @@ class DaraeiWidgetSyncWorker(
         }
 
         fun enqueueImmediateSync(context: Context) {
-            val request = OneTimeWorkRequestBuilder<DaraeiWidgetSyncWorker>().build()
+            val request = OneTimeWorkRequestBuilder<DaraeiWidgetSyncWorker>()
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.SECONDS)
+                .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 IMMEDIATE_WORK_NAME,
                 ExistingWorkPolicy.REPLACE,

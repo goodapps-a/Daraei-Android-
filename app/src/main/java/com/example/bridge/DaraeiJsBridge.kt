@@ -3,7 +3,6 @@ package com.example.bridge
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.webkit.JavascriptInterface
 import com.example.config.DaraeiConfig
 import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.model.CurrencyUnit
@@ -13,16 +12,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
- * JavaScript bridge exposed to the trusted Daraei PWA origin as `window.DaraeiAndroid`.
+ * Origin-bound WebMessage bridge for the Daraei Man Android shell.
  *
- * Security: Every bridge method verifies [currentTrustedUrlProvider] before accepting token,
- * preference, or state updates so third-party pages can never write to native storage.
+ * Security invariants:
+ * 1) Never registered via `addJavascriptInterface` (only `WebViewCompat.addWebMessageListener`).
+ * 2) Rejects every message from subframes (`!isMainFrame`) or any origin other than
+ *    [DaraeiConfig.trustedOrigin].
+ * 3) Enforces a strict payload size limit and explicit JSON command allowlist.
+ * 4) Validates authentication tokens before writing to encrypted storage and never logs them.
  */
 class DaraeiJsBridge(
-    private val context: Context,
-    private val currentTrustedUrlProvider: () -> String?,
+    context: Context,
     private val onThemeUpdate: (bgColorHex: String, isDark: Boolean) -> Unit,
 ) {
     private val appContext = context.applicationContext
@@ -32,22 +35,53 @@ class DaraeiJsBridge(
     private val selectionStore = WidgetSelectionStore(appContext)
     private val repository = DaraeiWidgetRepository(appContext)
 
-    private fun isCallerTrusted(): Boolean {
-        return DaraeiConfig.isTrustedOriginUrl(currentTrustedUrlProvider())
+    /**
+     * Entry point called by `WebViewCompat.addWebMessageListener`.
+     * Returns `true` if the message passed all origin, frame, size, and schema checks.
+     */
+    fun handleWebMessage(
+        rawJson: String?,
+        sourceOrigin: String?,
+        isMainFrame: Boolean,
+    ): Boolean {
+        if (!isMainFrame) return false
+        if (!isTrustedMessageOrigin(sourceOrigin)) return false
+        if (rawJson.isNullOrBlank() || rawJson.length > MAX_MESSAGE_CHARS) return false
+
+        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
+        return when (json.optString("type", "").trim()) {
+            CMD_SYNC_PWA_STATE -> {
+                val authToken = json.optString("authToken", "").trim().takeIf { it.isNotEmpty() }
+                val pwaStateJson = json.optString("pwaStateJson", "").takeIf { it.isNotBlank() }
+                syncPwaState(authToken, pwaStateJson)
+                true
+            }
+            CMD_THEME_CHANGED -> {
+                val bgHex = json.optString("bgColorHex", "").trim()
+                val isDark = json.optBoolean("isDark", false)
+                onThemeChanged(bgHex, isDark)
+                true
+            }
+            CMD_SET_PREFERENCES -> {
+                val unit = json.optString("currencyUnit", "").trim()
+                val privacy = json.optBoolean("privacyMode", false)
+                setPreferences(unit, privacy)
+                true
+            }
+            CMD_CLEAR_AUTH -> {
+                clearAuthToken()
+                true
+            }
+            else -> false
+        }
     }
 
-    /**
-     * Automatically syncs `localStorage.getItem('darayi-auth-token')` and
-     * `localStorage.getItem('darayi-v5')` from the live PWA into native widgets.
-     */
-    @JavascriptInterface
-    fun syncPwaState(authToken: String?, pwaStateJson: String?) {
-        if (!isCallerTrusted()) return
+    private fun syncPwaState(authToken: String?, pwaStateJson: String?) {
         val previousToken = tokenStore.getAuthToken()
-        val normalizedToken = authToken?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedToken = authToken?.takeIf { DaraeiConfig.isValidAuthToken(it) }
         val tokenChanged = normalizedToken != previousToken
 
-        if (normalizedToken == null && !previousToken.isNullOrBlank()) {
+        if (authToken == null && !previousToken.isNullOrBlank()) {
             tokenStore.clearAuthToken()
             scope.launch {
                 repository.clearPrivatePortfolioData()
@@ -65,21 +99,7 @@ class DaraeiJsBridge(
         }
     }
 
-    @JavascriptInterface
-    fun setAuthToken(token: String?) {
-        if (!isCallerTrusted()) return
-        if (token.isNullOrBlank()) {
-            clearAuthToken()
-            return
-        }
-        tokenStore.saveAuthToken(token)
-        DaraeiWidgetSyncWorker.schedulePeriodicSync(appContext)
-        DaraeiWidgetSyncWorker.enqueueImmediateSync(appContext)
-    }
-
-    @JavascriptInterface
-    fun clearAuthToken() {
-        if (!isCallerTrusted()) return
+    private fun clearAuthToken() {
         tokenStore.clearAuthToken()
         scope.launch {
             repository.clearPrivatePortfolioData()
@@ -87,9 +107,7 @@ class DaraeiJsBridge(
         }
     }
 
-    @JavascriptInterface
-    fun setPreferences(currencyUnit: String?, privacyMode: Boolean) {
-        if (!isCallerTrusted()) return
+    private fun setPreferences(currencyUnit: String?, privacyMode: Boolean) {
         val parsedUnit = when (currencyUnit?.trim()?.uppercase()) {
             "RIAL", "IRR" -> CurrencyUnit.RIAL
             else -> CurrencyUnit.TOMAN
@@ -101,21 +119,7 @@ class DaraeiJsBridge(
         }
     }
 
-    @JavascriptInterface
-    fun syncWidgetSnapshot(watchlistJson: String?, portfolioJson: String?) {
-        if (!isCallerTrusted()) return
-        scope.launch {
-            repository.ingestBridgeSnapshot(
-                watchlistJson = watchlistJson,
-                portfolioJson = portfolioJson,
-            )
-            repository.refreshAllWidgets()
-        }
-    }
-
-    @JavascriptInterface
-    fun onThemeChanged(bgColorHex: String?, isDark: Boolean) {
-        if (!isCallerTrusted()) return
+    private fun onThemeChanged(bgColorHex: String?, isDark: Boolean) {
         selectionStore.saveLastPwaDarkMode(isDark)
         val safeHex = bgColorHex?.trim()?.takeIf { HEX_COLOR_REGEX.matches(it) }
             ?: if (isDark) "#0B0D11" else "#F8FAFC"
@@ -125,6 +129,17 @@ class DaraeiJsBridge(
     }
 
     companion object {
+        const val CMD_SYNC_PWA_STATE = "syncPwaState"
+        const val CMD_THEME_CHANGED = "onThemeChanged"
+        const val CMD_SET_PREFERENCES = "setPreferences"
+        const val CMD_CLEAR_AUTH = "clearAuthToken"
+        const val MAX_MESSAGE_CHARS = 512 * 1024
+
         private val HEX_COLOR_REGEX = Regex("^#[0-9A-Fa-f]{6}$")
+
+        fun isTrustedMessageOrigin(sourceOrigin: String?): Boolean {
+            if (sourceOrigin.isNullOrBlank()) return false
+            return sourceOrigin.trim().trimEnd('/').equals(DaraeiConfig.trustedOrigin, ignoreCase = true)
+        }
     }
 }

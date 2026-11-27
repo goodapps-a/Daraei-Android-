@@ -6,6 +6,8 @@ import java.net.URLDecoder
 data class AuthCallbackPayload(
     val token: String?,
     val targetUrl: String,
+    val authError: String? = null,
+    val exchangeCode: String? = null,
 )
 
 /**
@@ -31,6 +33,8 @@ object DaraeiConfig {
     const val ME_ENDPOINT: String = "/api/me"
     const val GOOGLE_AUTH_START_PATH: String = "/api/auth/google/start"
     const val GOOGLE_AUTH_CALLBACK_PATH: String = "/api/auth/google/callback"
+    const val GOOGLE_AUTH_APP_CALLBACK_PATH: String = "/auth/app-callback"
+    const val AUTH_EXCHANGE_ENDPOINT: String = "/api/auth/app/exchange"
 
     // Aliases preserved for compatibility
     const val WATCHLIST_ENDPOINT: String = PRICES_ENDPOINT
@@ -64,21 +68,27 @@ object DaraeiConfig {
     const val PORTFOLIO_PAGE_PATH: String = "/"
 
     /**
-     * Custom URI scheme used for opening specific PWA paths from widgets or returning from
-     * Chrome Custom Tabs after Google Sign-In.
+     * Custom URI scheme used for opening specific PWA paths from widgets or fallback OAuth return.
      */
     const val DEEP_LINK_SCHEME: String = "daraei"
 
     /**
-     * Name of the JavaScript bridge object exposed to the trusted PWA origin (window.DaraeiAndroid).
+     * Origin-bound WebMessageListener object names (replaces unsafe addJavascriptInterface).
      */
-    const val JS_BRIDGE_NAME: String = "DaraeiAndroid"
+    const val WEB_MESSAGE_BRIDGE_NAME: String = "DaraeiBridge"
+    const val SPLASH_MESSAGE_BRIDGE_NAME: String = "DaraeiSplashBridge"
+    const val SPLASH_APP_ASSETS_ORIGIN: String = "https://appassets.androidplatform.net"
+
+    /**
+     * Preserved constant name for backward reference in tests.
+     */
+    const val JS_BRIDGE_NAME: String = WEB_MESSAGE_BRIDGE_NAME
 
     /**
      * User-Agent token appended in the WebView so the PWA can recognize it is running inside
      * the Android app.
      */
-    const val APP_USER_AGENT_MARKER: String = "DaraeiAndroidApp/1.0"
+    const val APP_USER_AGENT_MARKER: String = "DaraeiAndroidApp/1.1"
 
     /**
      * Periodic WorkManager refresh interval for home screen widgets (in minutes, min 15).
@@ -91,9 +101,19 @@ object DaraeiConfig {
     val primaryHost: String = URI(BASE_URL).host.lowercase()
 
     /**
+     * Exact trusted origin string (`https://darayi.clearworks.workers.dev`) used for
+     * `WebViewCompat.addWebMessageListener` origin allowlisting.
+     */
+    val trustedOrigin: String = "https://$primaryHost"
+
+    /**
      * Additional trusted hosts allowed to stay inside the WebView.
      */
     val allowedHosts: Set<String> = setOf(primaryHost)
+
+    private val SAFE_TOKEN_REGEX = Regex("^[A-Za-z0-9._~+/=-]{16,2048}$")
+    private val SAFE_CODE_REGEX = Regex("^[A-Za-z0-9._-]{16,256}$")
+    private val ALLOWED_AUTH_ERRORS = setOf("denied", "state", "token", "claims", "invalid", "error")
 
     fun isTrustedOriginUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
@@ -103,34 +123,69 @@ object DaraeiConfig {
         return host in allowedHosts
     }
 
+    fun isValidAuthToken(rawToken: String?): Boolean {
+        if (rawToken.isNullOrBlank()) return false
+        return SAFE_TOKEN_REGEX.matches(rawToken.trim())
+    }
+
     /**
      * Parses a Google OAuth return deep link in any supported format:
-     * - `daraei://auth-callback?token=...&path=/`
-     * - `daraei://auth-callback#login_token=...`
-     * - `daraei://auth?login_token=...`
-     * - `https://darayi.clearworks.workers.dev/#login_token=...`
-     * - `https://darayi.clearworks.workers.dev/?login_token=...`
+     * - Verified HTTPS App Link (recommended):
+     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?code=...`
+     *   - `https://darayi.clearworks.workers.dev/auth/app-callback#login_token=...`
+     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied`
+     * - Custom scheme fallback:
+     *   - `daraei://auth-callback#login_token=...`
+     *   - `daraei://auth-callback?code=...`
+     *   - `daraei://auth-callback?token=...&path=/`
+     *   - `daraei://auth-callback?auth_error=state`
+     * - Direct trusted HTTPS token link:
+     *   - `https://darayi.clearworks.workers.dev/#login_token=...`
      */
     fun parseAuthCallback(rawUri: String?): AuthCallbackPayload? {
         if (rawUri.isNullOrBlank()) return null
         val parsed = runCatching { URI(rawUri.trim()) }.getOrNull() ?: return null
         val scheme = parsed.scheme?.lowercase() ?: return null
         val host = parsed.host?.lowercase() ?: return null
+        val path = parsed.path?.lowercase().orEmpty()
 
         val isCustomSchemeCallback = scheme == DEEP_LINK_SCHEME &&
             (host == "auth-callback" || host == "auth" || host == "callback")
-        val isTrustedHttpsLoginToken = scheme == "https" && host in allowedHosts &&
+        val isHttpsAppCallbackPath = scheme == "https" && host in allowedHosts &&
+            path.startsWith(GOOGLE_AUTH_APP_CALLBACK_PATH)
+        val hasDirectHttpsAuthParam = scheme == "https" && host in allowedHosts &&
             (extractParam(parsed.rawFragment, "login_token") != null ||
-                extractParam(parsed.rawQuery, "login_token") != null)
+                extractParam(parsed.rawQuery, "login_token") != null ||
+                extractParam(parsed.rawQuery, "auth_error") != null)
 
-        if (!isCustomSchemeCallback && !isTrustedHttpsLoginToken) return null
+        if (!isCustomSchemeCallback && !isHttpsAppCallbackPath && !hasDirectHttpsAuthParam) {
+            return null
+        }
 
-        val token = (
+        val rawToken = (
             extractParam(parsed.rawFragment, "login_token")
                 ?: extractParam(parsed.rawQuery, "login_token")
                 ?: extractParam(parsed.rawQuery, "token")
                 ?: extractParam(parsed.rawFragment, "token")
-            )?.takeIf { it.isNotBlank() }
+            )?.trim()
+        val validToken = rawToken?.takeIf { isValidAuthToken(it) }
+
+        val rawCode = (
+            extractParam(parsed.rawQuery, "code")
+                ?: extractParam(parsed.rawFragment, "code")
+            )?.trim()
+        val validCode = rawCode?.takeIf { SAFE_CODE_REGEX.matches(it) }
+
+        val rawError = (
+            extractParam(parsed.rawQuery, "auth_error")
+                ?: extractParam(parsed.rawFragment, "auth_error")
+            )?.trim()?.lowercase()
+        val authError = when {
+            rawError != null && rawError in ALLOWED_AUTH_ERRORS -> rawError
+            rawError != null && rawError.isNotEmpty() -> "error"
+            rawToken != null && validToken == null -> "invalid"
+            else -> null
+        }
 
         val rawUrl = extractParam(parsed.rawQuery, "url")
         val rawPath = extractParam(parsed.rawQuery, "path")
@@ -140,18 +195,28 @@ object DaraeiConfig {
             !rawPath.isNullOrBlank() -> resolveSafeAppUrl(rawPath)
             else -> BASE_URL
         }
-        return AuthCallbackPayload(token = token, targetUrl = safeTarget)
+        return AuthCallbackPayload(
+            token = validToken,
+            targetUrl = safeTarget,
+            authError = authError,
+            exchangeCode = validCode,
+        )
     }
 
     /**
      * Resolves a relative path (e.g. "/portfolio") or deep link URI into a safe, same-origin
      * HTTPS URL under [BASE_URL]. Returns [BASE_URL] for any invalid or untrusted input.
+     * Never returns `/api/auth/google/start` or `/auth/app-callback` so OAuth redirect loops cannot happen.
      */
     fun resolveSafeAppUrl(rawTarget: String?): String {
         if (rawTarget.isNullOrBlank()) return BASE_URL
         val trimmed = rawTarget.trim()
 
         if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+            val lower = trimmed.lowercase()
+            if (lower.startsWith(GOOGLE_AUTH_START_PATH) || lower.startsWith(GOOGLE_AUTH_APP_CALLBACK_PATH)) {
+                return BASE_URL
+            }
             return BASE_URL.trimEnd('/') + trimmed
         }
 
@@ -161,11 +226,11 @@ object DaraeiConfig {
         if (scheme == DEEP_LINK_SCHEME) {
             val urlParam = extractParam(parsed.rawQuery, "url")
             if (!urlParam.isNullOrBlank() && isTrustedOriginUrl(urlParam)) {
-                return urlParam
+                return resolveSafeAppUrl(urlParam)
             }
             val pathParam = extractParam(parsed.rawQuery, "path")
             if (!pathParam.isNullOrBlank() && pathParam.startsWith("/") && !pathParam.startsWith("//")) {
-                return BASE_URL.trimEnd('/') + pathParam
+                return resolveSafeAppUrl(pathParam)
             }
             val hostAsRoute = parsed.host?.takeIf {
                 it.isNotBlank() && it != "open" && it != "auth-callback" && it != "auth" && it != "callback"
@@ -181,7 +246,11 @@ object DaraeiConfig {
 
         if (scheme == "https") {
             val host = parsed.host?.lowercase() ?: return BASE_URL
+            val path = parsed.path?.lowercase().orEmpty()
             if (host in allowedHosts) {
+                if (path.startsWith(GOOGLE_AUTH_START_PATH) || path.startsWith(GOOGLE_AUTH_APP_CALLBACK_PATH)) {
+                    return BASE_URL
+                }
                 return trimmed
             }
         }
@@ -198,6 +267,6 @@ object DaraeiConfig {
             }
             .firstOrNull { it.first == key }
             ?.second
-            ?.let { URLDecoder.decode(it, "UTF-8") }
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
     }
 }

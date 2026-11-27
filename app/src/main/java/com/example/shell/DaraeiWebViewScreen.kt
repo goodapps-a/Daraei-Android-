@@ -15,16 +15,19 @@ import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -100,7 +103,9 @@ fun DaraeiWebViewScreen(
     initialDarkMode: Boolean,
     pwaBackgroundColor: Color,
     pendingAuthToken: String?,
+    pendingAuthError: String? = null,
     onAuthTokenDelivered: () -> Unit,
+    onAuthErrorConsumed: () -> Unit = {},
     onPwaThemeDetected: (bgColorHex: String, isDark: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -127,6 +132,8 @@ fun DaraeiWebViewScreen(
     var splashReachedEnd by remember { mutableStateOf(false) }
     var showLocalSplash by remember { mutableStateOf(true) }
 
+    var lastDeliveredToken by remember { mutableStateOf<String?>(null) }
+
     // Wait briefly until the 3D coin is smoothly mid-flight before loading the heavy main WebView
     // so Chromium's shared GPU/renderer thread never stalls mid-splash.
     LaunchedEffect(splashFirstFrameDrawn, webViewRef) {
@@ -143,9 +150,23 @@ fun DaraeiWebViewScreen(
         }
     }
 
-    // Defer background widget sync and heavy localStorage parsing until AFTER the splash fades out
+    // Defer background widget sync, heavy localStorage parsing, AND immediately destroy the splash
+    // WebView + WebGL context as soon as the splash fades out so zero memory/GPU leaks remain.
     LaunchedEffect(showLocalSplash) {
         if (!showLocalSplash) {
+            delay(360L)
+            splashWebViewRef?.let { swv ->
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                    runCatching {
+                        WebViewCompat.removeWebMessageListener(swv, DaraeiConfig.SPLASH_MESSAGE_BRIDGE_NAME)
+                    }
+                }
+                swv.stopLoading()
+                swv.loadUrl("about:blank")
+                swv.destroy()
+            }
+            splashWebViewRef = null
+
             DaraeiWidgetSyncWorker.schedulePeriodicSync(context)
             DaraeiWidgetSyncWorker.enqueueImmediateSync(context)
             webViewRef?.let { wv ->
@@ -225,11 +246,24 @@ fun DaraeiWebViewScreen(
         }
     }
 
-    // Deliver auth token returned from Chrome Custom Tab or https/#login_token deep link
-    LaunchedEffect(pendingAuthToken, isLoading) {
+    // Surface user-facing Persian OAuth feedback cleanly on cancel/expiry/error
+    LaunchedEffect(pendingAuthError) {
+        val err = pendingAuthError ?: return@LaunchedEffect
+        val messageRes = when (err) {
+            "denied" -> R.string.auth_error_denied
+            "state" -> R.string.auth_error_state
+            else -> R.string.auth_error_generic
+        }
+        Toast.makeText(context, context.getString(messageRes), Toast.LENGTH_LONG).show()
+        onAuthErrorConsumed()
+    }
+
+    // Deliver auth token returned from Chrome Custom Tab or Verified App Link exactly once
+    LaunchedEffect(pendingAuthToken, isLoading, currentPageUrl) {
         val token = pendingAuthToken ?: return@LaunchedEffect
         val wv = webViewRef ?: return@LaunchedEffect
-        if (!isLoading && DaraeiConfig.isTrustedOriginUrl(currentPageUrl)) {
+        if (!isLoading && DaraeiConfig.isTrustedOriginUrl(currentPageUrl) && token != lastDeliveredToken) {
+            lastDeliveredToken = token
             deliverAuthTokenToPwa(wv, token)
             onAuthTokenDelivered()
         }
@@ -241,13 +275,21 @@ fun DaraeiWebViewScreen(
             pendingFileChooserCallback = null
             CookieManager.getInstance().flush()
             splashWebViewRef?.apply {
-                removeJavascriptInterface("DaraeiSplash")
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                    runCatching {
+                        WebViewCompat.removeWebMessageListener(this, DaraeiConfig.SPLASH_MESSAGE_BRIDGE_NAME)
+                    }
+                }
                 stopLoading()
                 destroy()
             }
             splashWebViewRef = null
             webViewRef?.apply {
-                removeJavascriptInterface(DaraeiConfig.JS_BRIDGE_NAME)
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                    runCatching {
+                        WebViewCompat.removeWebMessageListener(this, DaraeiConfig.WEB_MESSAGE_BRIDGE_NAME)
+                    }
+                }
                 stopLoading()
                 destroy()
             }
@@ -286,12 +328,23 @@ fun DaraeiWebViewScreen(
 
                     val jsBridge = DaraeiJsBridge(
                         context = ctx,
-                        currentTrustedUrlProvider = { currentPageUrl },
                         onThemeUpdate = { bgHex, isDark ->
                             onPwaThemeDetected(bgHex, isDark)
                         },
                     )
-                    addJavascriptInterface(jsBridge, DaraeiConfig.JS_BRIDGE_NAME)
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                        WebViewCompat.addWebMessageListener(
+                            this,
+                            DaraeiConfig.WEB_MESSAGE_BRIDGE_NAME,
+                            setOf(DaraeiConfig.trustedOrigin),
+                        ) { _, message, sourceOrigin, isMainFrame, _ ->
+                            jsBridge.handleWebMessage(
+                                rawJson = message.data,
+                                sourceOrigin = sourceOrigin.toString(),
+                                isMainFrame = isMainFrame,
+                            )
+                        }
+                    }
 
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
@@ -349,7 +402,8 @@ fun DaraeiWebViewScreen(
                                     view?.evaluateJavascript(PWA_STATE_SYNC_JS, null)
                                 }
                                 val token = pendingAuthToken
-                                if (!token.isNullOrBlank() && view != null) {
+                                if (!token.isNullOrBlank() && view != null && token != lastDeliveredToken) {
+                                    lastDeliveredToken = token
                                     deliverAuthTokenToPwa(view, token)
                                     onAuthTokenDelivered()
                                 }
@@ -538,6 +592,12 @@ fun DaraeiWebViewScreen(
             val splashBgArgb = if (initialDarkMode) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
             val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
+            val splashAssetLoader = remember(context) {
+                WebViewAssetLoader.Builder()
+                    .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context.applicationContext))
+                    .build()
+            }
+
             AndroidView(
                 modifier = Modifier
                     .fillMaxSize()
@@ -553,33 +613,55 @@ fun DaraeiWebViewScreen(
                         overScrollMode = View.OVER_SCROLL_NEVER
                         settings.apply {
                             javaScriptEnabled = true
-                            allowFileAccess = true
-                            allowFileAccessFromFileURLs = true
+                            allowFileAccess = false
+                            allowContentAccess = false
+                            @Suppress("DEPRECATION")
+                            allowFileAccessFromFileURLs = false
+                            @Suppress("DEPRECATION")
                             allowUniversalAccessFromFileURLs = false
                             domStorageEnabled = false
                             cacheMode = WebSettings.LOAD_NO_CACHE
                         }
-                        addJavascriptInterface(
-                            object {
-                                @JavascriptInterface
-                                fun onSplashFirstFrame() {
-                                    mainHandler.post { splashFirstFrameDrawn = true }
-                                }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): WebResourceResponse? {
+                                val uri = request?.url ?: return null
+                                return splashAssetLoader.shouldInterceptRequest(uri)
+                            }
 
-                                @JavascriptInterface
-                                fun onSplashReachedEnd() {
-                                    mainHandler.post { splashReachedEnd = true }
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean = true
+                        }
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                            WebViewCompat.addWebMessageListener(
+                                this,
+                                DaraeiConfig.SPLASH_MESSAGE_BRIDGE_NAME,
+                                setOf(DaraeiConfig.SPLASH_APP_ASSETS_ORIGIN),
+                            ) { _, message, sourceOrigin, isMainFrame, _ ->
+                                if (!isMainFrame) return@addWebMessageListener
+                                if (!sourceOrigin.toString().equals(DaraeiConfig.SPLASH_APP_ASSETS_ORIGIN, ignoreCase = true)) {
+                                    return@addWebMessageListener
                                 }
-
-                                @JavascriptInterface
-                                fun onSplashFinished() {
-                                    mainHandler.post { showLocalSplash = false }
+                                val evt = runCatching {
+                                    JSONObject(message.data.orEmpty()).optString("event", "")
+                                }.getOrDefault("")
+                                mainHandler.post {
+                                    when (evt) {
+                                        "first_frame" -> splashFirstFrameDrawn = true
+                                        "reached_end" -> splashReachedEnd = true
+                                        "finished" -> showLocalSplash = false
+                                    }
                                 }
-                            },
-                            "DaraeiSplash",
-                        )
+                            }
+                        } else {
+                            mainHandler.postDelayed({ splashReachedEnd = true }, 1800L)
+                        }
                         splashWebViewRef = this
-                        loadUrl("file:///android_asset/splash/index.html?mode=$splashMode")
+                        loadUrl("${DaraeiConfig.SPLASH_APP_ASSETS_ORIGIN}/assets/splash/index.html?mode=$splashMode")
                     }
                 },
             )
@@ -628,7 +710,6 @@ private fun deliverAuthTokenToPwa(webView: WebView, token: String) {
             if (typeof checkSession === 'function') {
               checkSession(true);
             } else {
-              location.hash = 'login_token=' + encodeURIComponent($quotedToken);
               location.reload();
             }
           } catch (e) {}
@@ -652,37 +733,46 @@ private const val SKIP_REMOTE_SPLASH_JS = """
 
 /**
  * Trusted-origin observer syncing `localStorage['darayi-auth-token']` and `localStorage['darayi-v5']`
- * directly into the Android widget store whenever the user logs in, edits featured assets, adds a
- * holding, switches Toman/Rial, or toggles Privacy Mode.
+ * via origin-bound `WebMessageListener` (`window.DaraeiBridge.postMessage`) whenever the user logs
+ * in/out, edits or deletes featured assets, adds/deletes transactions, switches Toman/Rial, or
+ * toggles Privacy Mode.
  */
 private const val PWA_STATE_SYNC_JS = """
 (function() {
   if (window.__daraeiStateSyncInstalled) return;
   window.__daraeiStateSyncInstalled = true;
   var lastPayload = '';
+  function isWatchedKey(k) {
+    return k === 'darayi-v5' || k === 'darayi-auth-token' || k === 'darayi-guest-v1' ||
+      (typeof k === 'string' && k.indexOf('darayi-acct-') === 0);
+  }
   function pushState() {
     try {
-      if (!window.DaraeiAndroid || typeof window.DaraeiAndroid.syncPwaState !== 'function') return;
+      if (!window.DaraeiBridge || typeof window.DaraeiBridge.postMessage !== 'function') return;
       var tok = localStorage.getItem('darayi-auth-token') || '';
       var st = localStorage.getItem('darayi-v5') || '';
       var sig = tok + '|' + st;
       if (sig === lastPayload) return;
       lastPayload = sig;
-      window.DaraeiAndroid.syncPwaState(tok, st);
+      window.DaraeiBridge.postMessage(JSON.stringify({
+        type: 'syncPwaState',
+        authToken: tok,
+        pwaStateJson: st
+      }));
     } catch (e) {}
   }
   pushState();
   var origSetItem = Storage.prototype.setItem;
   Storage.prototype.setItem = function(k, v) {
     origSetItem.apply(this, arguments);
-    if (k === 'darayi-v5' || k === 'darayi-auth-token') {
+    if (isWatchedKey(k)) {
       setTimeout(pushState, 80);
     }
   };
   var origRemoveItem = Storage.prototype.removeItem;
   Storage.prototype.removeItem = function(k) {
     origRemoveItem.apply(this, arguments);
-    if (k === 'darayi-v5' || k === 'darayi-auth-token') {
+    if (isWatchedKey(k)) {
       setTimeout(pushState, 80);
     }
   };
@@ -722,8 +812,12 @@ private const val THEME_OBSERVER_JS = """
                          document.documentElement.getAttribute('data-theme') === 'dark';
       var isDark = hasDarkClass || luminance < 0.45;
       var hex = toHex(rgb);
-      if (window.DaraeiAndroid && typeof window.DaraeiAndroid.onThemeChanged === 'function') {
-        window.DaraeiAndroid.onThemeChanged(hex, isDark);
+      if (window.DaraeiBridge && typeof window.DaraeiBridge.postMessage === 'function') {
+        window.DaraeiBridge.postMessage(JSON.stringify({
+          type: 'onThemeChanged',
+          bgColorHex: hex,
+          isDark: isDark
+        }));
       }
     } catch (e) {}
   }

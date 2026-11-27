@@ -12,8 +12,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30])
 class DaraeiApiAndLedgerTest {
 
     private val apiService = DaraeiWidgetApiService()
@@ -108,16 +110,38 @@ class DaraeiApiAndLedgerTest {
         val points = apiService.parseHistoryPoints(historyJson)
         assertEquals(listOf(293345.0, 293000.0, 293500.0), points)
 
+        val validHttpsToken = "daraei_https_token_abcdef0123456789"
         val httpsCallback = DaraeiConfig.parseAuthCallback(
-            "https://darayi.clearworks.workers.dev/#login_token=abc.def.123",
+            "https://darayi.clearworks.workers.dev/#login_token=$validHttpsToken",
         )
         assertNotNull(httpsCallback)
-        assertEquals("abc.def.123", httpsCallback!!.token)
+        assertEquals(validHttpsToken, httpsCallback!!.token)
 
+        val validSchemeToken = "daraei_scheme_token_9876543210fedcba"
         val schemeCallback = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback#login_token=xyz999",
+            "daraei://auth-callback#login_token=$validSchemeToken",
         )
         assertNotNull(schemeCallback)
-        assertEquals("xyz999", schemeCallback!!.token)
+        assertEquals(validSchemeToken, schemeCallback!!.token)
+    }
+
+    @Test
+    fun detectsExplicitEmptyHoldingsAndFeaturedArrays() {
+        val emptyStateJson = """
+            {
+              "holdings": [],
+              "featured": [],
+              "featuredCustomized": true,
+              "unit": "toman",
+              "privacy": false
+            }
+        """.trimIndent()
+        val parsed = apiService.parseUserDataResponse(emptyStateJson)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.hasHoldingsField)
+        assertTrue(parsed.transactions.isEmpty())
+        assertTrue(parsed.hasFeaturedField)
+        assertTrue(parsed.featuredIds.isEmpty())
+        assertEquals(true, parsed.featuredCustomized)
     }
 }

@@ -5,6 +5,8 @@ import androidx.glance.appwidget.updateAll
 import com.example.bridge.SecureTokenStore
 import com.example.shell.NetworkMonitor
 import com.example.widget.api.DaraeiWidgetApiService
+import com.example.widget.api.PricesFetchResult
+import com.example.widget.api.UserDataFetchResult
 import com.example.widget.cache.WidgetCacheStore
 import com.example.widget.cache.WidgetIconCache
 import com.example.widget.cache.WidgetSelectionStore
@@ -19,12 +21,18 @@ import com.example.widget.ui.CustomWatchlistWidget
 import com.example.widget.ui.PortfolioWidget
 import com.example.widget.ui.SingleAssetWidget
 import com.example.widget.ui.WatchlistWidget
-import java.io.IOException
+
+sealed interface WidgetSyncOutcome {
+    data object Success : WidgetSyncOutcome
+    data object AuthCleared : WidgetSyncOutcome
+    data class TransientFailure(val reason: String) : WidgetSyncOutcome
+}
 
 data class WatchlistWidgetUiState(
     val snapshot: WatchlistSnapshot,
     val currencyUnit: CurrencyUnit,
     val themeStyle: WidgetThemeStyle,
+    val isExplicitlyEmpty: Boolean = false,
 )
 
 data class SingleAssetWidgetUiState(
@@ -156,16 +164,22 @@ class DaraeiWidgetRepository(context: Context) {
 
     fun readWatchlistUiState(appWidgetId: Int): WatchlistWidgetUiState {
         val cached = cacheStore.loadWatchlist()
+        val explicitlySet = selectionStore.isFeaturedExplicitlySet()
         val featuredIds = selectionStore.getFeaturedAssetIds()
         val byId = cached.items.associateBy { it.id }
-        val orderedFeatured = featuredIds.mapNotNull { byId[it] }
-            .ifEmpty { cached.items.filter { it.isFeatured } }
-            .ifEmpty { cached.items.take(9) }
+        val orderedFeatured = if (explicitlySet && featuredIds.isEmpty()) {
+            emptyList()
+        } else {
+            featuredIds.mapNotNull { byId[it] }
+                .ifEmpty { cached.items.filter { it.isFeatured } }
+                .ifEmpty { cached.items.take(9) }
+        }
         val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
         return WatchlistWidgetUiState(
             snapshot = cached.copy(items = orderedFeatured, isOffline = offline),
             currencyUnit = tokenStore.getCurrencyUnit(),
             themeStyle = selectionStore.getWidgetTheme(appWidgetId),
+            isExplicitlyEmpty = explicitlySet && featuredIds.isEmpty(),
         )
     }
 
@@ -259,8 +273,9 @@ class DaraeiWidgetRepository(context: Context) {
             ?.let { apiService.parseUserDataResponse(it) }
 
         if (parsed != null) {
-            if (parsed.featuredIds.isNotEmpty()) {
-                selectionStore.saveFeaturedAssetIds(parsed.featuredIds)
+            if (parsed.hasFeaturedField) {
+                val allowEmpty = parsed.featuredCustomized != false
+                selectionStore.saveFeaturedAssetIds(parsed.featuredIds, allowEmpty = allowEmpty)
             }
             parsed.currencyUnit?.let { tokenStore.saveCurrencyUnit(it) }
             parsed.privacyMode?.let { tokenStore.savePrivacyMode(it) }
@@ -282,20 +297,30 @@ class DaraeiWidgetRepository(context: Context) {
                 )
             }
 
-            if (parsed.transactions.isNotEmpty() && liveItems.isNotEmpty()) {
-                val priceMap = liveItems.associateBy { it.id }
-                val computedHoldings = PortfolioCalculator.computeHoldingsFromLedger(
-                    transactions = parsed.transactions,
-                    livePricesById = priceMap,
-                )
-                cacheStore.savePortfolio(
-                    PortfolioSnapshot(
-                        holdings = computedHoldings,
-                        lastUpdatedEpochMillis = System.currentTimeMillis(),
-                        isOffline = false,
-                    ),
-                )
-                prefetchIconsForIds(computedHoldings.map { it.id })
+            if (parsed.hasHoldingsField) {
+                if (parsed.transactions.isEmpty()) {
+                    cacheStore.savePortfolio(
+                        PortfolioSnapshot(
+                            holdings = emptyList(),
+                            lastUpdatedEpochMillis = System.currentTimeMillis(),
+                            isOffline = false,
+                        ),
+                    )
+                } else if (liveItems.isNotEmpty()) {
+                    val priceMap = liveItems.associateBy { it.id }
+                    val computedHoldings = PortfolioCalculator.computeHoldingsFromLedger(
+                        transactions = parsed.transactions,
+                        livePricesById = priceMap,
+                    )
+                    cacheStore.savePortfolio(
+                        PortfolioSnapshot(
+                            holdings = computedHoldings,
+                            lastUpdatedEpochMillis = System.currentTimeMillis(),
+                            isOffline = false,
+                        ),
+                    )
+                    prefetchIconsForIds(computedHoldings.map { it.id })
+                }
             }
             prefetchIconsForIds(selectionStore.getFeaturedAssetIds())
         }
@@ -335,34 +360,49 @@ class DaraeiWidgetRepository(context: Context) {
         cacheStore.clearPortfolio()
     }
 
-    suspend fun syncFromBackend(): Boolean {
+    suspend fun syncFromBackend(): WidgetSyncOutcome {
         if (!networkMonitor.isCurrentlyOnline()) {
             cacheStore.markWatchlistOffline(true)
             cacheStore.markPortfolioOffline(true)
             refreshAllWidgets()
-            return false
+            return WidgetSyncOutcome.TransientFailure("offline")
         }
 
         val now = System.currentTimeMillis()
         val token = tokenStore.getAuthToken()
-        var encounteredNetworkError = false
+        var transientErrorReason: String? = null
+        var authWasCleared = false
 
         // 1. If authenticated, pull real cloud user settings, featured list, and holdings
         val cloudUserData = if (!token.isNullOrBlank()) {
-            try {
-                apiService.fetchUserData(token)
-            } catch (_: IOException) {
-                encounteredNetworkError = true
-                cacheStore.markPortfolioOffline(true)
-                null
+            when (val userRes = apiService.fetchUserDataResult(token)) {
+                is UserDataFetchResult.Success -> userRes.payload
+                UserDataFetchResult.Unauthorized -> {
+                    // Session token expired or revoked on server: immediately clear stale private data
+                    tokenStore.clearAuthToken()
+                    cacheStore.clearPortfolio()
+                    authWasCleared = true
+                    null
+                }
+                is UserDataFetchResult.HttpError -> {
+                    transientErrorReason = "user_http_${userRes.code}"
+                    cacheStore.markPortfolioOffline(true)
+                    null
+                }
+                UserDataFetchResult.NetworkError -> {
+                    transientErrorReason = "user_network"
+                    cacheStore.markPortfolioOffline(true)
+                    null
+                }
             }
         } else {
             null
         }
 
         if (cloudUserData != null) {
-            if (cloudUserData.featuredIds.isNotEmpty()) {
-                selectionStore.saveFeaturedAssetIds(cloudUserData.featuredIds)
+            if (cloudUserData.hasFeaturedField) {
+                val allowEmpty = cloudUserData.featuredCustomized != false
+                selectionStore.saveFeaturedAssetIds(cloudUserData.featuredIds, allowEmpty = allowEmpty)
             }
             cloudUserData.currencyUnit?.let { tokenStore.saveCurrencyUnit(it) }
             cloudUserData.privacyMode?.let { tokenStore.savePrivacyMode(it) }
@@ -371,12 +411,18 @@ class DaraeiWidgetRepository(context: Context) {
 
         // 2. Fetch live prices from GET /api/prices
         val featuredIds = selectionStore.getFeaturedAssetIds()
-        var liveItems: List<WatchlistItem>? = null
-        try {
-            liveItems = apiService.fetchLivePrices(featuredIds)
-        } catch (_: IOException) {
-            encounteredNetworkError = true
-            cacheStore.markWatchlistOffline(true)
+        val liveItems: List<WatchlistItem>? = when (val pricesRes = apiService.fetchLivePricesResult(featuredIds)) {
+            is PricesFetchResult.Success -> pricesRes.items
+            is PricesFetchResult.HttpError -> {
+                transientErrorReason = "prices_http_${pricesRes.code}"
+                cacheStore.markWatchlistOffline(true)
+                null
+            }
+            PricesFetchResult.NetworkError -> {
+                transientErrorReason = "prices_network"
+                cacheStore.markWatchlistOffline(true)
+                null
+            }
         }
 
         if (!liveItems.isNullOrEmpty()) {
@@ -410,8 +456,8 @@ class DaraeiWidgetRepository(context: Context) {
             iconIdsToPrefetch.addAll(featuredIds)
             iconIdsToPrefetch.addAll(pinnedSingleIds)
 
-            // 3. Compute exact portfolio holdings against fresh live prices
-            if (cloudUserData != null) {
+            // 3. Compute exact portfolio holdings against fresh live prices (including empty deletion!)
+            if (cloudUserData != null && cloudUserData.hasHoldingsField) {
                 val priceMap = enrichedItems.associateBy { it.id }
                 val holdings = PortfolioCalculator.computeHoldingsFromLedger(
                     transactions = cloudUserData.transactions,
@@ -428,10 +474,23 @@ class DaraeiWidgetRepository(context: Context) {
             }
 
             prefetchIconsForIds(iconIdsToPrefetch.toList())
+        } else if (cloudUserData != null && cloudUserData.hasHoldingsField && cloudUserData.transactions.isEmpty()) {
+            // Even if price refresh had a transient glitch, empty holdings can still be reflected immediately
+            cacheStore.savePortfolio(
+                PortfolioSnapshot(
+                    holdings = emptyList(),
+                    lastUpdatedEpochMillis = now,
+                    isOffline = false,
+                ),
+            )
         }
 
         refreshAllWidgets()
-        return !encounteredNetworkError
+        return when {
+            transientErrorReason != null -> WidgetSyncOutcome.TransientFailure(transientErrorReason)
+            authWasCleared -> WidgetSyncOutcome.AuthCleared
+            else -> WidgetSyncOutcome.Success
+        }
     }
 
     suspend fun refreshAllWidgets() {

@@ -71,7 +71,9 @@ class WatchlistWidget : GlanceAppWidget() {
                 themeStyle = themeStyle,
                 lastUpdatedEpochMillis = uiState.snapshot.lastUpdatedEpochMillis,
                 isOffline = uiState.snapshot.isOffline,
-                emptyMessage = context.getString(R.string.widget_open_to_sync),
+                emptyMessage = context.getString(
+                    if (uiState.isExplicitlyEmpty) R.string.widget_featured_empty else R.string.widget_open_to_sync,
+                ),
                 openAction = actionStartActivity(
                     createOpenAppIntent(context, DaraeiConfig.WATCHLIST_PAGE_PATH),
                 ),
@@ -197,15 +199,16 @@ internal fun AssetListWidgetCard(
                 )
             }
         } else {
+            val visibleItems = items.take(WidgetBitmapRenderer.maxVisibleRows())
             LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                itemsIndexed(items, itemId = { _, item -> item.id.hashCode().toLong() }) { index, item ->
+                itemsIndexed(visibleItems, itemId = { _, item -> item.id.hashCode().toLong() }) { index, item ->
                     val rowBmp = WidgetBitmapRenderer.renderAssetListRow(
                         context = context,
                         item = item,
                         currencyUnit = currencyUnit,
                         unitShort = unitShort,
                         palette = palette,
-                        drawBottomDivider = index < items.lastIndex,
+                        drawBottomDivider = index < visibleItems.lastIndex,
                     )
                     Box(
                         modifier = GlanceModifier

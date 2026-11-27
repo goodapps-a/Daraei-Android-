@@ -73,18 +73,30 @@ class WidgetSelectionStore(context: Context) {
             .commit()
     }
 
-    fun saveFeaturedAssetIds(assetIds: List<String>) {
-        if (assetIds.isEmpty()) return
-        val serialized = assetIds
+    fun saveFeaturedAssetIds(assetIds: List<String>, allowEmpty: Boolean = true) {
+        val cleaned = assetIds
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .joinToString(DELIMITER)
-        prefs.edit().putString(KEY_FEATURED_IDS, serialized).commit()
+        if (cleaned.isEmpty() && !allowEmpty) return
+        val serialized = cleaned.joinToString(DELIMITER)
+        prefs.edit()
+            .putString(KEY_FEATURED_IDS, serialized)
+            .putBoolean(KEY_FEATURED_EXPLICITLY_SET, true)
+            .commit()
+    }
+
+    fun isFeaturedExplicitlySet(): Boolean {
+        return prefs.getBoolean(KEY_FEATURED_EXPLICITLY_SET, false)
     }
 
     fun getFeaturedAssetIds(): List<String> {
+        val explicitlySet = prefs.getBoolean(KEY_FEATURED_EXPLICITLY_SET, false)
         val raw = prefs.getString(KEY_FEATURED_IDS, null)
+        if (explicitlySet) {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw.split(DELIMITER).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        }
         if (raw.isNullOrBlank()) return DaraeiConfig.DEFAULT_FEATURED_IDS
         val parsed = raw.split(DELIMITER).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         return parsed.ifEmpty { DaraeiConfig.DEFAULT_FEATURED_IDS }
@@ -108,6 +120,7 @@ class WidgetSelectionStore(context: Context) {
         private const val KEY_SINGLE_PREFIX = "single_asset_"
         private const val KEY_CUSTOM_PREFIX = "custom_assets_"
         private const val KEY_FEATURED_IDS = "featured_asset_ids"
+        private const val KEY_FEATURED_EXPLICITLY_SET = "featured_asset_ids_explicit"
         private const val KEY_LAST_PWA_DARK = "last_pwa_dark_mode"
         private const val DELIMITER = "\u001F"
     }

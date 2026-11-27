@@ -6,10 +6,15 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
+import android.text.BidiFormatter
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristic
+import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.text.TextUtils
 import androidx.annotation.ColorInt
@@ -20,19 +25,29 @@ import com.example.widget.calc.PortfolioCalculator
 import com.example.widget.model.CurrencyUnit
 import com.example.widget.model.PortfolioHoldingComputed
 import com.example.widget.model.WatchlistItem
+import kotlin.math.roundToInt
 
 /**
- * High-DPI Canvas/Bitmap widget renderer using the authentic bundled Vazirmatn TTF weights
- * (Regular 400, Medium 500, SemiBold 600, Bold 700, ExtraBold 800, Black 900) and exact GitHub
- * repository icons (`WidgetIconCache.resolveSiteIconBitmap`).
+ * Binder-safe, BiDi/RTL-accurate Canvas/Bitmap widget renderer using authentic bundled Vazirmatn
+ * TTF weights (Regular 400, Medium 500, SemiBold 600, Bold 700, ExtraBold 800, Black 900) and
+ * exact GitHub repository icons (`WidgetIconCache.resolveSiteIconBitmap`).
  *
- * Rendering widget typography and vector/flag/crypto icons via Canvas guarantees:
- * 1) Zero `RemoteViews` `InflateException` crashes (never inflates forbidden `<View>` tags).
- * 2) 100% authentic Vazirmatn 400–900 font weights on Xiaomi MIUI/HyperOS, Samsung OneUI, and
- *    stock Android launchers (bypassing launchers that ignore `@font/` in third-party RemoteViews).
- * 3) Exact visual parity with `#featuredGrid .market-card` and list/portfolio cards on the live site.
+ * Key engineering guarantees:
+ * 1) **Authentic Persian BiDi/RTL shaping**: uses `StaticLayout.Builder` with
+ *    `TextDirectionHeuristics.RTL` + `BidiFormatter` for Persian/mixed text and explicit
+ *    `TextDirectionHeuristics.LTR` for numeric/signed strings (`-0.10%`, `+13.00%`, `293,045`),
+ *    so mixed Persian+digits never reorder and long Persian names truncate cleanly on the left.
+ * 2) **Binder IPC safety (`TransactionTooLargeException` prevention)**:
+ *    - On Android 12+ (API 31+), calls `Bitmap.asShared()` so bitmaps cross Binder via Ashmem FD
+ *      (~200 bytes) instead of copying raw pixels.
+ *    - On Android 7–11 (API 24–30), scales down dimensions cleanly and caps list rows to 5 so the
+ *      entire RemoteViews transaction always stays well under Android's 1 MB Binder buffer.
+ * 3) **Zero `RemoteViews` inflation crashes**: never inflates forbidden `<View>` tags and wraps
+ *    every render call in `runCatching` with a tiny fallback bitmap.
  */
 internal object WidgetBitmapRenderer {
+
+    private val rtlBidiFormatter: BidiFormatter by lazy { BidiFormatter.getInstance(true) }
 
     private data class FontSet(
         val regular: Typeface,
@@ -45,6 +60,31 @@ internal object WidgetBitmapRenderer {
 
     @Volatile
     private var cachedFonts: FontSet? = null
+
+    /**
+     * Maximum list rows rendered in a single RemoteViews transaction.
+     * - API 31+ (`Bitmap.asShared()`): up to 10 rows safely via Ashmem FD.
+     * - API 24–30 (inline Binder): up to 5 compact rows (~455 KB total), strictly below 1 MB.
+     */
+    fun maxVisibleRows(): Int = if (supportsSharedBitmaps()) 10 else 5
+
+    private fun supportsSharedBitmaps(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    private fun scaleForApi(logicalPx: Float, api31Ratio: Float, legacyRatio: Float): Float {
+        return logicalPx * if (supportsSharedBitmaps()) api31Ratio else legacyRatio
+    }
+
+    private fun toBinderSafeBitmap(bitmap: Bitmap): Bitmap {
+        return if (supportsSharedBitmaps()) {
+            runCatching { bitmap.asShared() }.getOrDefault(bitmap)
+        } else {
+            bitmap
+        }
+    }
+
+    private fun safeFallbackBitmap(): Bitmap {
+        return toBinderSafeBitmap(Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888))
+    }
 
     private fun fonts(context: Context): FontSet {
         cachedFonts?.let { return it }
@@ -59,13 +99,38 @@ internal object WidgetBitmapRenderer {
     }
 
     /**
+     * Draws a single shaped line inside `[left, left + width]` vertically centered at `centerY`
+     * using `StaticLayout.Builder` for accurate Persian/Arabic ligatures, BiDi ordering, and
+     * RTL/LTR truncation.
+     */
+    private fun drawShapedSingleLine(
+        canvas: Canvas,
+        text: CharSequence,
+        paint: TextPaint,
+        left: Float,
+        width: Float,
+        centerY: Float,
+        alignment: Layout.Alignment,
+        direction: TextDirectionHeuristic,
+    ) {
+        val safeW = width.roundToInt().coerceAtLeast(1)
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, safeW)
+            .setAlignment(alignment)
+            .setTextDirection(direction)
+            .setIncludePad(false)
+            .setMaxLines(1)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+        val top = centerY - layout.height / 2f
+        canvas.save()
+        canvas.translate(left, top)
+        layout.draw(canvas)
+        canvas.restore()
+    }
+
+    /**
      * Renders the 2x2 Square Single Asset Widget ("تک ارز") matching `#featuredGrid .market-card`
-     * from `src/index.html`:
-     * - Top-right: 36dp circular real flag / gold bar / coin / crypto icon
-     * - Top-left of icon (right-aligned): Persian name (Vazirmatn Black 900) + Symbol (Regular 400)
-     * - Middle-right: Hero price (Vazirmatn Black 900) + Unit (SemiBold 600)
-     * - Bottom-left: Glowing smooth 1D sparkline + terminal dot (or update timestamp)
-     * - Bottom-right: Bordered rounded `%` change pill (ExtraBold 800)
+     * from `src/index.html`.
      */
     fun renderSingleAssetCard(
         context: Context,
@@ -73,16 +138,21 @@ internal object WidgetBitmapRenderer {
         currencyUnit: CurrencyUnit,
         palette: WidgetPalette,
         lastUpdatedEpochMillis: Long,
-    ): Bitmap {
-        val w = 540
-        val h = 540
+    ): Bitmap = runCatching {
+        val scale = if (supportsSharedBitmaps()) 440f / 540f else 320f / 540f
+        val w = (540f * scale).roundToInt()
+        val h = w
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
+        canvas.scale(scale, scale)
+
+        val logicalW = 540f
+        val logicalH = 540f
         val f = fonts(context)
 
         val pad = 42f
         val iconSize = 104
-        val iconLeft = w - pad - iconSize
+        val iconLeft = logicalW - pad - iconSize
         val iconTop = pad + 4f
 
         // 1. Top-right exact site icon
@@ -92,36 +162,55 @@ internal object WidgetBitmapRenderer {
             symbol = asset.symbol,
             name = asset.name,
             category = asset.category,
-            sizePx = iconSize,
+            sizePx = (iconSize * scale).roundToInt().coerceAtLeast(48),
         )
-        canvas.drawBitmap(iconBmp, iconLeft, iconTop, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.drawBitmap(
+            iconBmp,
+            null,
+            RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize),
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+        )
 
-        // 2. Top right-aligned asset name (Black 900) + symbol (Regular 400) to the left of icon
-        val textRight = iconLeft - 24f
+        // 2. Top right-aligned Persian name (Black 900, RTL) + symbol (Regular 400, LTR)
+        val textRight = iconLeft - 22f
         val maxNameWidth = (textRight - pad).coerceAtLeast(140f)
 
         val namePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.black
             color = palette.textPrimaryArgb
             textSize = 40f
-            textAlign = Paint.Align.RIGHT
         }
-        val ellipsizedName = TextUtils.ellipsize(asset.name, namePaint, maxNameWidth, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(ellipsizedName, textRight, pad + 46f, namePaint)
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = rtlBidiFormatter.unicodeWrap(asset.name, TextDirectionHeuristics.RTL),
+            paint = namePaint,
+            left = pad,
+            width = maxNameWidth,
+            centerY = pad + 32f,
+            alignment = Layout.Alignment.ALIGN_NORMAL,
+            direction = TextDirectionHeuristics.RTL,
+        )
 
-        val symPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = f.regular
-            color = palette.textSecondaryArgb
-            textSize = 30f
-            textAlign = Paint.Align.RIGHT
-        }
         val showSym = asset.symbol.isNotBlank() && !asset.symbol.equals(asset.name, ignoreCase = true)
         if (showSym) {
-            val ellipsizedSym = TextUtils.ellipsize(asset.symbol, symPaint, maxNameWidth, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(ellipsizedSym, textRight, pad + 94f, symPaint)
+            val symPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = f.regular
+                color = palette.textSecondaryArgb
+                textSize = 30f
+            }
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = asset.symbol,
+                paint = symPaint,
+                left = pad,
+                width = maxNameWidth,
+                centerY = pad + 82f,
+                alignment = Layout.Alignment.ALIGN_OPPOSITE,
+                direction = TextDirectionHeuristics.LTR,
+            )
         }
 
-        // 3. Middle right-aligned Hero Price (Black 900) + Unit below (SemiBold 600)
+        // 3. Middle right-aligned Hero Price (Black 900, LTR) + Unit below (SemiBold 600, RTL)
         val priceNumberOnly = PortfolioCalculator.formatMoney(
             amountInToman = asset.latestPrice,
             unit = currencyUnit,
@@ -137,28 +226,43 @@ internal object WidgetBitmapRenderer {
             else -> context.getString(R.string.unit_toman)
         }
 
-        val priceMaxWidth = w - (pad * 2f)
+        val priceMaxWidth = logicalW - (pad * 2f)
         val pricePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.black
             color = palette.textPrimaryArgb
             textSize = 72f
-            textAlign = Paint.Align.RIGHT
         }
-        // Auto-fit very long numbers cleanly so nothing ever clips
         while (pricePaint.measureText(priceNumberOnly) > priceMaxWidth && pricePaint.textSize > 38f) {
             pricePaint.textSize -= 2f
         }
-        canvas.drawText(priceNumberOnly, w - pad, 306f, pricePaint)
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = priceNumberOnly,
+            paint = pricePaint,
+            left = pad,
+            width = priceMaxWidth,
+            centerY = 282f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.LTR,
+        )
 
         val unitPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.semibold
             color = palette.textSecondaryArgb
             textSize = 32f
-            textAlign = Paint.Align.RIGHT
         }
-        canvas.drawText(unitLabel, w - pad, 358f, unitPaint)
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = unitLabel,
+            paint = unitPaint,
+            left = pad,
+            width = priceMaxWidth,
+            centerY = 346f,
+            alignment = if (asset.isUsdQuoted) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL,
+            direction = if (asset.isUsdQuoted) TextDirectionHeuristics.LTR else TextDirectionHeuristics.RTL,
+        )
 
-        // 4. Bottom-right bordered % change pill (ExtraBold 800)
+        // 4. Bottom-right bordered % change pill (ExtraBold 800, strict LTR so `-0.10%` never flips)
         val isPositive = asset.changePercent >= 0.0
         val changeColor = if (isPositive) palette.positiveGreenArgb else palette.negativeRedArgb
         val pillFill = if (isPositive) palette.pillPositiveFillArgb else palette.pillNegativeFillArgb
@@ -169,31 +273,44 @@ internal object WidgetBitmapRenderer {
             typeface = f.extrabold
             color = changeColor
             textSize = 34f
-            textAlign = Paint.Align.CENTER
         }
         val pillTextW = pillTextPaint.measureText(percentText)
         val pillW = (pillTextW + 52f).coerceIn(146f, 236f)
         val pillH = 74f
-        val pillRect = RectF(w - pad - pillW, h - pad - pillH, w - pad, h - pad)
+        val pillRect = RectF(logicalW - pad - pillW, logicalH - pad - pillH, logicalW - pad, logicalH - pad)
 
-        val pillFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = pillFill
-        }
-        val pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f
-            color = pillStroke
-        }
-        canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillFillPaint)
-        canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillStrokePaint)
-
-        val fm = pillTextPaint.fontMetrics
-        val pillBaseline = pillRect.centerY() - (fm.ascent + fm.descent) / 2f
-        canvas.drawText(percentText, pillRect.centerX(), pillBaseline, pillTextPaint)
+        canvas.drawRoundRect(
+            pillRect,
+            pillH / 2f,
+            pillH / 2f,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = pillFill
+            },
+        )
+        canvas.drawRoundRect(
+            pillRect,
+            pillH / 2f,
+            pillH / 2f,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.5f
+                color = pillStroke
+            },
+        )
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = percentText,
+            paint = pillTextPaint,
+            left = pillRect.left + 8f,
+            width = pillRect.width() - 16f,
+            centerY = pillRect.centerY(),
+            alignment = Layout.Alignment.ALIGN_CENTER,
+            direction = TextDirectionHeuristics.LTR,
+        )
 
         // 5. Bottom-left smooth glowing 1D sparkline (or update timestamp)
-        val sparkRect = RectF(pad, h - pad - 80f, pillRect.left - 24f, h - pad - 6f)
+        val sparkRect = RectF(pad, logicalH - pad - 80f, pillRect.left - 24f, logicalH - pad - 6f)
         if (asset.sparkline.size >= 2 && sparkRect.width() > 40f) {
             drawSparkline(
                 canvas = canvas,
@@ -210,19 +327,25 @@ internal object WidgetBitmapRenderer {
                 typeface = f.regular
                 color = palette.textSecondaryArgb
                 textSize = 26f
-                textAlign = Paint.Align.LEFT
             }
-            canvas.drawText(timeText, pad, pillRect.centerY() + 10f, timePaint)
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = timeText,
+                paint = timePaint,
+                left = pad,
+                width = (pillRect.left - pad - 16f).coerceAtLeast(80f),
+                centerY = pillRect.centerY(),
+                alignment = Layout.Alignment.ALIGN_NORMAL,
+                direction = TextDirectionHeuristics.FIRSTSTRONG_RTL,
+            )
         }
 
-        return bmp
-    }
+        toBinderSafeBitmap(bmp)
+    }.getOrElse { safeFallbackBitmap() }
 
     /**
      * Renders the unified asset row used identically by BOTH "ارزهای منتخب" (`WatchlistWidget`)
-     * AND "ارزهای دلخواه" (`CustomWatchlistWidget`):
-     * Left: real site icon -> Middle: Bold 700 Persian Name + Regular 400 Symbol ->
-     * Right: Black 900 Price + SemiBold 600 Unit stacked cleanly over ExtraBold 800 % Change.
+     * AND "ارزهای دلخواه" (`CustomWatchlistWidget`).
      */
     fun renderAssetListRow(
         context: Context,
@@ -231,7 +354,7 @@ internal object WidgetBitmapRenderer {
         unitShort: String,
         palette: WidgetPalette,
         drawBottomDivider: Boolean = true,
-    ): Bitmap {
+    ): Bitmap = runCatching {
         val priceNumber = PortfolioCalculator.formatMoney(
             amountInToman = item.latestPrice,
             unit = currencyUnit,
@@ -249,7 +372,7 @@ internal object WidgetBitmapRenderer {
             palette.negativeRedArgb
         }
 
-        return renderUnifiedRowCanvas(
+        renderUnifiedRowCanvas(
             context = context,
             id = item.id,
             name = item.name,
@@ -262,7 +385,7 @@ internal object WidgetBitmapRenderer {
             palette = palette,
             drawBottomDivider = drawBottomDivider,
         )
-    }
+    }.getOrElse { safeFallbackBitmap() }
 
     /**
      * Renders a Portfolio holding row with the exact same visual language & real site icons.
@@ -275,7 +398,7 @@ internal object WidgetBitmapRenderer {
         privacyMode: Boolean,
         palette: WidgetPalette,
         drawBottomDivider: Boolean = true,
-    ): Bitmap {
+    ): Bitmap = runCatching {
         val valueText = PortfolioCalculator.formatMoney(
             amountInToman = holding.currentValue,
             unit = currencyUnit,
@@ -293,7 +416,7 @@ internal object WidgetBitmapRenderer {
             else -> palette.negativeRedArgb
         }
 
-        return renderUnifiedRowCanvas(
+        renderUnifiedRowCanvas(
             context = context,
             id = holding.id,
             name = holding.name.ifBlank { holding.symbol },
@@ -306,7 +429,7 @@ internal object WidgetBitmapRenderer {
             palette = palette,
             drawBottomDivider = drawBottomDivider,
         )
-    }
+    }.getOrElse { safeFallbackBitmap() }
 
     private fun renderUnifiedRowCanvas(
         context: Context,
@@ -321,15 +444,20 @@ internal object WidgetBitmapRenderer {
         palette: WidgetPalette,
         drawBottomDivider: Boolean,
     ): Bitmap {
-        val w = 960
-        val h = 152
+        // Binder-safe scaling: 600x95 on API 31+ (asShared Ashmem), 380x60 on API 24–30 (91 KB/row)
+        val scale = if (supportsSharedBitmaps()) 600f / 960f else 380f / 960f
+        val logicalW = 960f
+        val logicalH = 152f
+        val w = (logicalW * scale).roundToInt()
+        val h = (logicalH * scale).roundToInt()
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        val f = fonts(context)
+        canvas.scale(scale, scale)
 
+        val f = fonts(context)
         val padX = 16f
         val iconSize = 96
-        val iconTop = (h - iconSize) / 2f
+        val iconTop = (logicalH - iconSize) / 2f
 
         // 1. Left: Exact site circular icon
         val iconBmp = WidgetIconCache.resolveSiteIconBitmap(
@@ -338,45 +466,80 @@ internal object WidgetBitmapRenderer {
             symbol = symbol,
             name = name,
             category = category,
-            sizePx = iconSize,
+            sizePx = (iconSize * scale).roundToInt().coerceAtLeast(40),
         )
-        canvas.drawBitmap(iconBmp, padX, iconTop, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.drawBitmap(
+            iconBmp,
+            null,
+            RectF(padX, iconTop, padX + iconSize, iconTop + iconSize),
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+        )
 
-        // 2. Right: Price (Black 900) + Unit (SemiBold 600) on top line, % change (ExtraBold 800) below
+        // 2. Right: Price (Black 900, LTR) + Unit (SemiBold 600, LTR) on top line, % change below
         val unitPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.semibold
             color = palette.textSecondaryArgb
             textSize = 30f
-            textAlign = Paint.Align.RIGHT
         }
         val pricePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.black
             color = palette.textPrimaryArgb
             textSize = 42f
-            textAlign = Paint.Align.RIGHT
         }
         val pctPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.extrabold
             color = percentColorArgb
             textSize = 33f
-            textAlign = Paint.Align.RIGHT
         }
 
-        val rightEdge = w - padX
+        val rightEdge = logicalW - padX
+        val maxRightCol = 390f
         val unitWidth = if (unitText.isNotEmpty()) unitPaint.measureText(unitText) + 10f else 0f
-        if (unitText.isNotEmpty()) {
-            canvas.drawText(unitText, rightEdge, 68f, unitPaint)
+        while (pricePaint.measureText(priceText) + unitWidth > maxRightCol && pricePaint.textSize > 26f) {
+            pricePaint.textSize -= 2f
         }
-        val priceRight = rightEdge - unitWidth
-        canvas.drawText(priceText, priceRight, 68f, pricePaint)
-        canvas.drawText(percentText, rightEdge, 118f, pctPaint)
+
+        if (unitText.isNotEmpty()) {
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = unitText,
+                paint = unitPaint,
+                left = rightEdge - unitWidth,
+                width = unitWidth,
+                centerY = 54f,
+                alignment = Layout.Alignment.ALIGN_OPPOSITE,
+                direction = TextDirectionHeuristics.LTR,
+            )
+        }
+        val priceWidth = pricePaint.measureText(priceText).coerceAtMost(maxRightCol - unitWidth) + 8f
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = priceText,
+            paint = pricePaint,
+            left = rightEdge - unitWidth - priceWidth,
+            width = priceWidth,
+            centerY = 52f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.LTR,
+        )
+        val pctWidth = pctPaint.measureText(percentText).coerceAtMost(maxRightCol) + 12f
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = percentText,
+            paint = pctPaint,
+            left = rightEdge - pctWidth,
+            width = pctWidth,
+            centerY = 104f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.LTR,
+        )
 
         val rightColWidth = maxOf(
             pricePaint.measureText(priceText) + unitWidth,
             pctPaint.measureText(percentText),
-        )
+        ).coerceAtMost(maxRightCol)
 
-        // 3. Middle: Persian asset name (Bold 700) + Symbol (Regular 400) right next to icon
+        // 3. Middle: Persian asset name (Bold 700, BiDi RTL) + Symbol (Regular 400, LTR)
         val nameLeft = padX + iconSize + 24f
         val maxMiddleWidth = (rightEdge - rightColWidth - 28f - nameLeft).coerceAtLeast(120f)
         val showSymbol = symbol.isNotBlank() && !symbol.equals(name, ignoreCase = true)
@@ -385,36 +548,61 @@ internal object WidgetBitmapRenderer {
             typeface = f.bold
             color = palette.textPrimaryArgb
             textSize = 38f
-            textAlign = Paint.Align.LEFT
         }
-        val ellipsizedName = TextUtils.ellipsize(name, namePaint, maxMiddleWidth, TextUtils.TruncateAt.END).toString()
+        val nameIsRtl = containsRtlChar(name)
+        val nameAlignment = if (nameIsRtl) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL
+        val nameDir = if (nameIsRtl) TextDirectionHeuristics.RTL else TextDirectionHeuristics.LTR
 
         if (showSymbol) {
-            canvas.drawText(ellipsizedName, nameLeft, 68f, namePaint)
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = if (nameIsRtl) rtlBidiFormatter.unicodeWrap(name, TextDirectionHeuristics.RTL) else name,
+                paint = namePaint,
+                left = nameLeft,
+                width = maxMiddleWidth,
+                centerY = 52f,
+                alignment = nameAlignment,
+                direction = nameDir,
+            )
             val symPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = f.regular
                 color = palette.textSecondaryArgb
                 textSize = 28f
-                textAlign = Paint.Align.LEFT
             }
-            val ellipsizedSym = TextUtils.ellipsize(symbol, symPaint, maxMiddleWidth, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(ellipsizedSym, nameLeft, 114f, symPaint)
+            val symIsRtl = containsRtlChar(symbol)
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = symbol,
+                paint = symPaint,
+                left = nameLeft,
+                width = maxMiddleWidth,
+                centerY = 102f,
+                alignment = if (symIsRtl) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL,
+                direction = if (symIsRtl) TextDirectionHeuristics.RTL else TextDirectionHeuristics.LTR,
+            )
         } else {
-            val fm = namePaint.fontMetrics
-            val cy = h / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(ellipsizedName, nameLeft, cy, namePaint)
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = if (nameIsRtl) rtlBidiFormatter.unicodeWrap(name, TextDirectionHeuristics.RTL) else name,
+                paint = namePaint,
+                left = nameLeft,
+                width = maxMiddleWidth,
+                centerY = logicalH / 2f,
+                alignment = nameAlignment,
+                direction = nameDir,
+            )
         }
 
-        // 4. Crisp hairline divider drawn directly on Canvas (no forbidden `<View>` in RemoteViews!)
+        // 4. Crisp hairline divider drawn directly on Canvas
         if (drawBottomDivider) {
             val divPaint = Paint().apply {
                 color = palette.dividerArgb
                 strokeWidth = 2.5f
             }
-            canvas.drawLine(padX, h - 2f, w - padX, h - 2f, divPaint)
+            canvas.drawLine(padX, logicalH - 2f, logicalW - padX, logicalH - 2f, divPaint)
         }
 
-        return bmp
+        return toBinderSafeBitmap(bmp)
     }
 
     /**
@@ -427,54 +615,84 @@ internal object WidgetBitmapRenderer {
         subtitle: String,
         offlineLabel: String?,
         palette: WidgetPalette,
-    ): Bitmap {
-        val w = 720
-        val h = 112
+    ): Bitmap = runCatching {
+        val scale = if (supportsSharedBitmaps()) 540f / 720f else 360f / 720f
+        val logicalW = 720f
+        val logicalH = 112f
+        val w = (logicalW * scale).roundToInt()
+        val h = (logicalH * scale).roundToInt()
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
+        canvas.scale(scale, scale)
         val f = fonts(context)
 
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = f.extrabold
-            color = palette.textPrimaryArgb
-            textSize = 42f
-            textAlign = Paint.Align.RIGHT
-        }
-        val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = f.regular
-            color = palette.textSecondaryArgb
-            textSize = 28f
-            textAlign = Paint.Align.RIGHT
-        }
-
-        canvas.drawText(title, w - 8f, 50f, titlePaint)
-        canvas.drawText(subtitle, w - 8f, 94f, subPaint)
-
+        var reservedLeft = 8f
         if (!offlineLabel.isNullOrBlank()) {
             val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = f.semibold
                 color = palette.offlineBadgeTextArgb
                 textSize = 26f
-                textAlign = Paint.Align.CENTER
             }
             val bw = badgeTextPaint.measureText(offlineLabel) + 34f
             val bh = 46f
-            val rect = RectF(8f, (h - bh) / 2f, 8f + bw, (h + bh) / 2f)
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.offlineBadgeBgArgb
-            }
-            canvas.drawRoundRect(rect, bh / 2f, bh / 2f, bgPaint)
-            val fm = badgeTextPaint.fontMetrics
-            canvas.drawText(offlineLabel, rect.centerX(), rect.centerY() - (fm.ascent + fm.descent) / 2f, badgeTextPaint)
+            val rect = RectF(8f, (logicalH - bh) / 2f, 8f + bw, (logicalH + bh) / 2f)
+            canvas.drawRoundRect(
+                rect,
+                bh / 2f,
+                bh / 2f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.offlineBadgeBgArgb },
+            )
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = offlineLabel,
+                paint = badgeTextPaint,
+                left = rect.left + 4f,
+                width = rect.width() - 8f,
+                centerY = rect.centerY(),
+                alignment = Layout.Alignment.ALIGN_CENTER,
+                direction = TextDirectionHeuristics.RTL,
+            )
+            reservedLeft = rect.right + 14f
         }
 
-        return bmp
-    }
+        val textWidth = (logicalW - 8f - reservedLeft).coerceAtLeast(120f)
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = f.extrabold
+            color = palette.textPrimaryArgb
+            textSize = 42f
+        }
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = rtlBidiFormatter.unicodeWrap(title, TextDirectionHeuristics.RTL),
+            paint = titlePaint,
+            left = reservedLeft,
+            width = textWidth,
+            centerY = 34f,
+            alignment = Layout.Alignment.ALIGN_NORMAL,
+            direction = TextDirectionHeuristics.RTL,
+        )
+
+        val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = f.regular
+            color = palette.textSecondaryArgb
+            textSize = 28f
+        }
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = rtlBidiFormatter.unicodeWrap(subtitle, TextDirectionHeuristics.RTL),
+            paint = subPaint,
+            left = reservedLeft,
+            width = textWidth,
+            centerY = 82f,
+            alignment = Layout.Alignment.ALIGN_NORMAL,
+            direction = TextDirectionHeuristics.RTL,
+        )
+
+        toBinderSafeBitmap(bmp)
+    }.getOrElse { safeFallbackBitmap() }
 
     /**
-     * Renders the Portfolio Widget hero summary header matching the site & user's design:
-     * Left: Label ("پرتفوی") + Black 900 total value + unit
-     * Right: ExtraBold 800 `↑ +13.00%` + Regular 400 P&L delta + timestamp
+     * Renders the Portfolio Widget hero summary header.
      */
     fun renderPortfolioHeroHeader(
         context: Context,
@@ -488,11 +706,15 @@ internal object WidgetBitmapRenderer {
         privacyMode: Boolean,
         offlineLabel: String?,
         palette: WidgetPalette,
-    ): Bitmap {
-        val w = 840
-        val h = 156
+    ): Bitmap = runCatching {
+        val scale = if (supportsSharedBitmaps()) 600f / 840f else 400f / 840f
+        val logicalW = 840f
+        val logicalH = 156f
+        val w = (logicalW * scale).roundToInt()
+        val h = (logicalH * scale).roundToInt()
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
+        canvas.scale(scale, scale)
         val f = fonts(context)
 
         val padX = 12f
@@ -502,68 +724,109 @@ internal object WidgetBitmapRenderer {
             typeface = f.semibold
             color = palette.textSecondaryArgb
             textSize = 32f
-            textAlign = Paint.Align.LEFT
         }
-        canvas.drawText(headerLabel, padX, 44f, labelPaint)
+        val lblW = labelPaint.measureText(headerLabel).coerceAtMost(240f) + 8f
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = rtlBidiFormatter.unicodeWrap(headerLabel, TextDirectionHeuristics.RTL),
+            paint = labelPaint,
+            left = padX,
+            width = lblW,
+            centerY = 34f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.RTL,
+        )
 
         if (!offlineLabel.isNullOrBlank()) {
-            val lblW = labelPaint.measureText(headerLabel)
             val bPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = f.semibold
                 color = palette.offlineBadgeTextArgb
                 textSize = 24f
-                textAlign = Paint.Align.CENTER
             }
             val bw = bPaint.measureText(offlineLabel) + 28f
             val bh = 38f
-            val rect = RectF(padX + lblW + 16f, 14f, padX + lblW + 16f + bw, 14f + bh)
-            canvas.drawRoundRect(rect, bh / 2f, bh / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.offlineBadgeBgArgb
-            })
-            val fm = bPaint.fontMetrics
-            canvas.drawText(offlineLabel, rect.centerX(), rect.centerY() - (fm.ascent + fm.descent) / 2f, bPaint)
+            val rect = RectF(padX + lblW + 12f, 15f, padX + lblW + 12f + bw, 15f + bh)
+            canvas.drawRoundRect(
+                rect,
+                bh / 2f,
+                bh / 2f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.offlineBadgeBgArgb },
+            )
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = offlineLabel,
+                paint = bPaint,
+                left = rect.left + 4f,
+                width = rect.width() - 8f,
+                centerY = rect.centerY(),
+                alignment = Layout.Alignment.ALIGN_CENTER,
+                direction = TextDirectionHeuristics.RTL,
+            )
         }
 
-        // Bottom-left hero total portfolio value (Black 900) + short unit (Medium 500)
+        // Bottom-left hero total portfolio value (Black 900, LTR) + short unit (Medium 500, LTR)
         val totalPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.black
             color = palette.textPrimaryArgb
             textSize = 58f
-            textAlign = Paint.Align.LEFT
         }
-        while (totalPaint.measureText(totalValueNumber) > 490f && totalPaint.textSize > 34f) {
+        while (totalPaint.measureText(totalValueNumber) > 470f && totalPaint.textSize > 32f) {
             totalPaint.textSize -= 2f
         }
-        canvas.drawText(totalValueNumber, padX, 124f, totalPaint)
+        val totalW = totalPaint.measureText(totalValueNumber).coerceAtMost(470f) + 8f
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = totalValueNumber,
+            paint = totalPaint,
+            left = padX,
+            width = totalW,
+            centerY = 104f,
+            alignment = Layout.Alignment.ALIGN_NORMAL,
+            direction = TextDirectionHeuristics.LTR,
+        )
         if (!privacyMode && unitShort.isNotEmpty()) {
-            val totalW = totalPaint.measureText(totalValueNumber)
             val unitPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = f.medium
                 color = palette.textSecondaryArgb
                 textSize = 32f
-                textAlign = Paint.Align.LEFT
             }
-            canvas.drawText(unitShort, padX + totalW + 10f, 122f, unitPaint)
+            drawShapedSingleLine(
+                canvas = canvas,
+                text = unitShort,
+                paint = unitPaint,
+                left = padX + totalW + 4f,
+                width = 64f,
+                centerY = 110f,
+                alignment = Layout.Alignment.ALIGN_NORMAL,
+                direction = TextDirectionHeuristics.LTR,
+            )
         }
 
-        // Right column: Crisp vector arrow + % P&L (ExtraBold 800) stacked over P&L amount + update time
+        // Right column: Crisp vector arrow + % P&L (ExtraBold 800, LTR) over P&L amount + update time
         val pnlColor = when {
             privacyMode -> palette.textPrimaryArgb
             isProfit -> palette.positiveGreenArgb
             else -> palette.negativeRedArgb
         }
-        val pctDisplay = if (privacyMode) pnlPercentText else "\u200E$pnlPercentText"
         val pctPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.extrabold
             color = pnlColor
             textSize = 44f
-            textAlign = Paint.Align.RIGHT
         }
-        canvas.drawText(pctDisplay, w - padX, 62f, pctPaint)
+        val pctW = pctPaint.measureText(pnlPercentText).coerceAtMost(290f) + 8f
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = pnlPercentText,
+            paint = pctPaint,
+            left = logicalW - padX - pctW,
+            width = pctW,
+            centerY = 48f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.LTR,
+        )
 
         if (!privacyMode) {
-            val pctW = pctPaint.measureText(pctDisplay)
-            val cx = w - padX - pctW - 22f
+            val cx = logicalW - padX - pctW - 18f
             val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = pnlColor
                 style = Paint.Style.STROKE
@@ -587,55 +850,74 @@ internal object WidgetBitmapRenderer {
             typeface = f.regular
             color = palette.textSecondaryArgb
             textSize = 27f
-            textAlign = Paint.Align.RIGHT
         }
-        canvas.drawText(metaText, w - padX, 114f, metaPaint)
+        drawShapedSingleLine(
+            canvas = canvas,
+            text = metaText,
+            paint = metaPaint,
+            left = logicalW - padX - 340f,
+            width = 340f,
+            centerY = 104f,
+            alignment = Layout.Alignment.ALIGN_OPPOSITE,
+            direction = TextDirectionHeuristics.LTR,
+        )
 
-        return bmp
-    }
+        toBinderSafeBitmap(bmp)
+    }.getOrElse { safeFallbackBitmap() }
 
     /**
-     * Renders centered multiline Vazirmatn Medium text for empty / login / offline states.
+     * Renders centered multiline Vazirmatn Medium RTL text for empty / login / offline states.
      */
     fun renderCenteredMessage(
         context: Context,
         message: String,
         palette: WidgetPalette,
-    ): Bitmap {
-        val w = 720
-        val h = 180
+    ): Bitmap = runCatching {
+        val scale = if (supportsSharedBitmaps()) 520f / 720f else 360f / 720f
+        val logicalW = 720f
+        val logicalH = 180f
+        val w = (logicalW * scale).roundToInt()
+        val h = (logicalH * scale).roundToInt()
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
+        canvas.scale(scale, scale)
         val f = fonts(context)
 
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = f.medium
             color = palette.textSecondaryArgb
             textSize = 34f
-            textAlign = Paint.Align.CENTER
         }
-        val words = message.split(" ")
-        val lines = mutableListOf<String>()
-        var current = ""
-        for (word in words) {
-            val candidate = if (current.isEmpty()) word else "$current $word"
-            if (paint.measureText(candidate) <= w - 64f) {
-                current = candidate
-            } else {
-                if (current.isNotEmpty()) lines += current
-                current = word
+        val wrapped = rtlBidiFormatter.unicodeWrap(message, TextDirectionHeuristics.RTL)
+        val textBoxW = (logicalW - 64f).roundToInt()
+        val layout = StaticLayout.Builder.obtain(wrapped, 0, wrapped.length, paint, textBoxW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setTextDirection(TextDirectionHeuristics.RTL)
+            .setLineSpacing(6f, 1.0f)
+            .setIncludePad(false)
+            .setMaxLines(3)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+
+        val top = ((logicalH - layout.height) / 2f).coerceAtLeast(8f)
+        canvas.save()
+        canvas.translate(32f, top)
+        layout.draw(canvas)
+        canvas.restore()
+
+        toBinderSafeBitmap(bmp)
+    }.getOrElse { safeFallbackBitmap() }
+
+    private fun containsRtlChar(text: String): Boolean {
+        for (ch in text) {
+            val dir = Character.getDirectionality(ch)
+            if (dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT ||
+                dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
+            ) {
+                return true
             }
         }
-        if (current.isNotEmpty()) lines += current
-
-        val lineHeight = 48f
-        val totalHeight = lines.size * lineHeight
-        var y = (h - totalHeight) / 2f + 34f
-        for (line in lines) {
-            canvas.drawText(line, w / 2f, y, paint)
-            y += lineHeight
-        }
-        return bmp
+        return false
     }
 
     private fun drawSparkline(

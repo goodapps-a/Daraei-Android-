@@ -24,9 +24,20 @@ html, body {
 <script>
 window.__splashCanFinish = false;
 window.__splashEndedSent = false;
+window.__splashDoneFn = null;
 window.__releaseSplash = function() {
   window.__splashCanFinish = true;
+  if (window.__splashEndedSent && typeof window.__splashDoneFn === 'function') {
+    window.__splashDoneFn();
+  }
 };
+function postSplashEvent(evt) {
+  try {
+    if (window.DaraeiSplashBridge && typeof window.DaraeiSplashBridge.postMessage === 'function') {
+      window.DaraeiSplashBridge.postMessage(JSON.stringify({ event: evt }));
+    }
+  } catch (e) {}
+}
 /* CoinSplash v3 — 3D coin toss + word-by-word title. Raw WebGL, zero dependencies.
    CoinSplash.run({face:'coin-face.png', fallback:'icon-512.png', words:['دارایی','من'], onDone:fn}) */
 (function(w){'use strict';
@@ -106,7 +117,7 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
   gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,m.v,gl.STATIC_DRAW);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,m.i,gl.STATIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER,gb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-40,0,-40,40,0,-40,-40,0,40,40,0,40]),gl.STATIC_DRAW);
   var cam,S,oy=0,zs=0;
-  function layout(){var dpr=Math.min(w.devicePixelRatio||1,1.5),W=ov.clientWidth||innerWidth,Hh=ov.clientHeight||innerHeight;cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr);gl.viewport(0,0,cv.width,cv.height);fbo(cv.width,cv.height);
+  function layout(){var dpr=Math.min(w.devicePixelRatio||1,1.75),W=ov.clientWidth||innerWidth,Hh=ov.clientHeight||innerHeight;cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr);gl.viewport(0,0,cv.width,cv.height);fbo(cv.width,cv.height);
    var c=camera(W/Hh),l=pj(c.vp,-1,H,0),r=pj(c.vp,1,H,0),wp=(r[0]-l[0])/2*W,fz=Math.max(16,Math.min(40,wp*.17)),gap=fz*1.1,dx=(o.dx==null?fz*.18:o.dx);
    oy=0;c.vp=mul(tr(0,oy,0),c.vp);cam=c;var b=pj(c.vp,0,0,1);
    txt.style.fontSize=fz+'px';txt.style.left=dx+'px';txt.style.right=(-dx)+'px';txt.style.top='auto';txt.style.bottom='calc(env(safe-area-inset-bottom,0px) + '+Math.round(o.bottom==null?Math.max(36,Hh*.09):o.bottom)+'px)'}
@@ -137,11 +148,14 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,ft);gl.uniform1i(U(pq,'uT'),0);gl.uniform2f(U(pq,'uPx'),1/Wd,1/Hd);gl.uniform1f(U(pq,'uRho'),.17*rpx);gl.uniform3fv(U(pq,'uInk'),ink);
    var hf=rpx*1.15+4;gl.enable(gl.SCISSOR_TEST);gl.scissor(Math.floor((p0[0]*.5+.5)*Wd-hf),Math.floor((p0[1]*.5+.5)*Hd-hf),Math.ceil(2*hf),Math.ceil(2*hf));
    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.disable(gl.SCISSOR_TEST);gl.enable(gl.DEPTH_TEST)}
-  if(reduced){draw(END);spans.forEach(function(e){e.style.transform='none'});setTimeout(done,900);return}var prev=performance.now(),el=0,firstSent=false,at=[TU+.15,TU+.4];
+  if(reduced){draw(END);spans.forEach(function(e){e.style.transform='none'});window.__splashEndedSent=true;window.__splashDoneFn=done;if(o.onFirstFrame)o.onFirstFrame();if(o.onReachedEnd)o.onReachedEnd();if(window.__splashCanFinish)done();return}
+  window.__splashDoneFn=done;
+  var prev=performance.now(),el=0,firstSent=false,at=[TU+.15,TU+.4];
   (function loop(now){if(fin)return;var dt=Math.min(Math.max((now-prev)/1000,0),0.045);prev=now;el+=dt*SP;draw(Math.min(el,END));
    if(!firstSent){firstSent=true;if(o.onFirstFrame)o.onFirstFrame();}
    while(shown<spans.length&&el>=at[shown])show(spans[shown++]);
-   if(el>=END){if(!window.__splashEndedSent){window.__splashEndedSent=true;if(o.onReachedEnd)o.onReachedEnd();}if(window.__splashCanFinish&&el>END+.25)return done();}raf=requestAnimationFrame(loop)})(prev)}
+   if(el>=END){raf=0;if(!window.__splashEndedSent){window.__splashEndedSent=true;if(o.onReachedEnd)o.onReachedEnd();}if(window.__splashCanFinish)done();return;}
+   raf=requestAnimationFrame(loop)})(prev)}
  cv.addEventListener('webglcontextlost',function(e){e.preventDefault();still()})}
 w.CoinSplash={run:run}})(window);
 
@@ -164,34 +178,12 @@ w.CoinSplash={run:run}})(window);
       speed: 1.25,
       dx: -3,
       words: ['دارایی', 'من'],
-      onFirstFrame: function() {
-        try {
-          if (window.DaraeiSplash && window.DaraeiSplash.onSplashFirstFrame) {
-            window.DaraeiSplash.onSplashFirstFrame();
-          }
-        } catch (e) {}
-      },
-      onReachedEnd: function() {
-        try {
-          if (window.DaraeiSplash && window.DaraeiSplash.onSplashReachedEnd) {
-            window.DaraeiSplash.onSplashReachedEnd();
-          }
-        } catch (e) {}
-      },
-      onDone: function() {
-        try {
-          if (window.DaraeiSplash && window.DaraeiSplash.onSplashFinished) {
-            window.DaraeiSplash.onSplashFinished();
-          }
-        } catch (e) {}
-      }
+      onFirstFrame: function() { postSplashEvent('first_frame'); },
+      onReachedEnd: function() { postSplashEvent('reached_end'); },
+      onDone: function() { postSplashEvent('finished'); }
     });
   } else {
-    try {
-      if (window.DaraeiSplash && window.DaraeiSplash.onSplashReachedEnd) {
-        window.DaraeiSplash.onSplashReachedEnd();
-      }
-    } catch (e) {}
+    postSplashEvent('reached_end');
   }
 })();
 </script>

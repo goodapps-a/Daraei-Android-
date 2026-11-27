@@ -210,8 +210,9 @@ class PortfolioWidget : GlanceAppWidget() {
 
             Spacer(modifier = GlanceModifier.height(2.dp))
 
+            val visibleHoldings = state.summary.holdings.take(WidgetBitmapRenderer.maxVisibleRows())
             LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                itemsIndexed(state.summary.holdings, itemId = { _, h -> h.id.hashCode().toLong() }) { idx, holding ->
+                itemsIndexed(visibleHoldings, itemId = { _, h -> h.id.hashCode().toLong() }) { idx, holding ->
                     val rowBmp = WidgetBitmapRenderer.renderPortfolioHoldingRow(
                         context = context,
                         holding = holding,
@@ -219,7 +220,7 @@ class PortfolioWidget : GlanceAppWidget() {
                         unitShort = unitShort,
                         privacyMode = state.privacyMode,
                         palette = palette,
-                        drawBottomDivider = idx < state.summary.holdings.lastIndex,
+                        drawBottomDivider = idx < visibleHoldings.lastIndex,
                     )
                     Box(
                         modifier = GlanceModifier

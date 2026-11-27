@@ -9,22 +9,47 @@ import com.example.widget.model.WatchlistItem
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.Response
 import retrofit2.Retrofit
+import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.POST
 import retrofit2.http.Url
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+sealed interface PricesFetchResult {
+    data class Success(val items: List<WatchlistItem>) : PricesFetchResult
+    data class HttpError(val code: Int) : PricesFetchResult
+    data object NetworkError : PricesFetchResult
+}
+
+sealed interface UserDataFetchResult {
+    data class Success(val payload: DaraeiUserDataPayload) : UserDataFetchResult
+    data object Unauthorized : UserDataFetchResult
+    data class HttpError(val code: Int) : UserDataFetchResult
+    data object NetworkError : UserDataFetchResult
+}
 
 interface DaraeiBackendEndpoints {
     @GET
     suspend fun getRawJson(
         @Url endpointUrl: String,
         @Header("Authorization") authorization: String? = null,
+    ): Response<ResponseBody>
+
+    @POST
+    suspend fun postRawJson(
+        @Url endpointUrl: String,
+        @Body body: RequestBody,
     ): Response<ResponseBody>
 }
 
@@ -69,23 +94,77 @@ class DaraeiWidgetApiService {
 
     fun isPortfolioEndpointConfigured(): Boolean = DaraeiConfig.USER_DATA_ENDPOINT.isNotBlank()
 
+    suspend fun fetchLivePricesResult(
+        featuredIds: List<String> = DaraeiConfig.DEFAULT_FEATURED_IDS,
+    ): PricesFetchResult {
+        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.PRICES_ENDPOINT)
+        return try {
+            val response = endpoints.getRawJson(url, null)
+            if (!response.isSuccessful) {
+                return PricesFetchResult.HttpError(response.code())
+            }
+            val body = response.body()?.string() ?: return PricesFetchResult.HttpError(response.code())
+            val parsed = parsePricesApiResponse(body, featuredIds)
+                ?: return PricesFetchResult.HttpError(response.code())
+            PricesFetchResult.Success(parsed)
+        } catch (_: IOException) {
+            PricesFetchResult.NetworkError
+        }
+    }
+
     suspend fun fetchLivePrices(
         featuredIds: List<String> = DaraeiConfig.DEFAULT_FEATURED_IDS,
     ): List<WatchlistItem>? {
-        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.PRICES_ENDPOINT)
-        val response = endpoints.getRawJson(url, null)
-        if (!response.isSuccessful) return null
-        val body = response.body()?.string() ?: return null
-        return parsePricesApiResponse(body, featuredIds)
+        return when (val result = fetchLivePricesResult(featuredIds)) {
+            is PricesFetchResult.Success -> result.items
+            else -> null
+        }
+    }
+
+    suspend fun fetchUserDataResult(authToken: String): UserDataFetchResult {
+        if (authToken.isBlank()) return UserDataFetchResult.Unauthorized
+        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.USER_DATA_ENDPOINT)
+        return try {
+            val response = endpoints.getRawJson(url, "Bearer $authToken")
+            if (response.code() == 401) {
+                return UserDataFetchResult.Unauthorized
+            }
+            if (!response.isSuccessful) {
+                return UserDataFetchResult.HttpError(response.code())
+            }
+            val body = response.body()?.string() ?: return UserDataFetchResult.HttpError(response.code())
+            val parsed = parseUserDataResponse(body)
+                ?: return UserDataFetchResult.HttpError(response.code())
+            UserDataFetchResult.Success(parsed)
+        } catch (_: IOException) {
+            UserDataFetchResult.NetworkError
+        }
     }
 
     suspend fun fetchUserData(authToken: String): DaraeiUserDataPayload? {
-        if (authToken.isBlank()) return null
-        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.USER_DATA_ENDPOINT)
-        val response = endpoints.getRawJson(url, "Bearer $authToken")
-        if (!response.isSuccessful) return null
-        val body = response.body()?.string() ?: return null
-        return parseUserDataResponse(body)
+        return when (val result = fetchUserDataResult(authToken)) {
+            is UserDataFetchResult.Success -> result.payload
+            else -> null
+        }
+    }
+
+    /**
+     * Exchanges a short-lived one-time app login code received via Android Verified App Link
+     * (`/auth/app-callback?code=...`) for a session Bearer token via `POST /api/auth/app/exchange`.
+     */
+    suspend fun exchangeAppAuthCode(code: String): String? {
+        if (code.isBlank()) return null
+        val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.AUTH_EXCHANGE_ENDPOINT)
+        return runCatching {
+            val payload = JSONObject().put("code", code).toString()
+            val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val response = endpoints.postRawJson(url, body)
+            if (!response.isSuccessful) return@runCatching null
+            val raw = response.body()?.string() ?: return@runCatching null
+            val json = JSONObject(raw)
+            val token = json.optString("token", "").trim()
+            token.takeIf { DaraeiConfig.isValidAuthToken(it) }
+        }.getOrNull()
     }
 
     suspend fun fetchAssetSparkline(assetId: String, range: String = "1D"): List<Double> {
@@ -177,6 +256,14 @@ class DaraeiWidgetApiService {
         val dataObj = root.optJSONObject("data") ?: root
         val settingsObj = dataObj.optJSONObject("settings") ?: dataObj
 
+        val hasHoldingsField = dataObj.has("holdings") && !dataObj.isNull("holdings")
+        val hasFeaturedField = dataObj.has("featured") && !dataObj.isNull("featured")
+        val featuredCustomized = when {
+            settingsObj.has("featuredCustomized") -> settingsObj.optBoolean("featuredCustomized", false)
+            dataObj.has("featuredCustomized") -> dataObj.optBoolean("featuredCustomized", false)
+            else -> null
+        }
+
         val transactions = parseTransactionsArray(dataObj.optJSONArray("holdings"))
         val featuredIds = parseStringArray(dataObj.optJSONArray("featured"))
         val watchIds = parseStringArray(dataObj.optJSONArray("watch"))
@@ -214,6 +301,9 @@ class DaraeiWidgetApiService {
             currencyUnit = unit,
             privacyMode = privacy,
             isDarkTheme = isDark,
+            hasHoldingsField = hasHoldingsField,
+            hasFeaturedField = hasFeaturedField,
+            featuredCustomized = featuredCustomized,
         )
     }
 

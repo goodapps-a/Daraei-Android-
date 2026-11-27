@@ -12,6 +12,9 @@
     <string name="download_started">دانلود فایل آغاز شد…</string>
     <string name="download_failed">خطا در شروع دانلود فایل.</string>
     <string name="google_login_opening">در حال باز کردن ورود با گوگل در مرورگر امن…</string>
+    <string name="auth_error_denied">ورود با گوگل لغو شد.</string>
+    <string name="auth_error_state">نشست امنیتی ورود منقضی شد. لطفاً دوباره تلاش کنید.</string>
+    <string name="auth_error_generic">ورود با گوگل انجام نشد. لطفاً دوباره تلاش کنید.</string>
     <string name="offline_icon_desc">آیکون قطع بودن اینترنت</string>
     <string name="daraei_logo_desc">لوگوی Daraei Man</string>
     <string name="cd_refresh_button">تازه‌سازی</string>
@@ -34,6 +37,7 @@
     <string name="widget_last_update_prefix">بروزرسانی:</string>
     <string name="widget_never_updated">همگام‌سازی نشده</string>
     <string name="widget_open_to_sync">برای همگام‌سازی قیمت‌های واقعی، برنامه را باز کنید</string>
+    <string name="widget_featured_empty">هیچ ارز منتخبی انتخاب نشده است. از برنامه اضافه کنید.</string>
     <string name="widget_please_login">برای مشاهده سبد دارایی، وارد حساب کاربری شوید</string>
     <string name="widget_empty_portfolio">هنوز دارایی ثبت‌شده‌ای همگام‌سازی نشده است</string>
     <string name="widget_portfolio_header">پرتفوی</string>

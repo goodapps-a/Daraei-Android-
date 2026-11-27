@@ -91,19 +91,62 @@ class DaraeiShellRoutingTest {
 
     @Test
     fun parseAuthCallback_extractsTokenAndTrustedPath() {
+        val validToken = "daraei_sess_token_0123456789abcdef"
         val payload = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback?token=abc.def.ghi&path=%2Fportfolio",
+            "daraei://auth-callback?token=$validToken&path=%2Fportfolio",
         )
-        assertEquals("abc.def.ghi", payload?.token)
+        assertEquals(validToken, payload?.token)
         assertEquals("https://darayi.clearworks.workers.dev/portfolio", payload?.targetUrl)
     }
 
     @Test
     fun parseAuthCallback_rejectsUntrustedRedirectHost() {
+        val validToken = "daraei_sess_token_fedcba9876543210"
         val payload = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback?token=xyz&url=https%3A%2F%2Fevil.example.com%2Fsteal",
+            "daraei://auth-callback?token=$validToken&url=https%3A%2F%2Fevil.example.com%2Fsteal",
         )
-        assertEquals("xyz", payload?.token)
+        assertEquals(validToken, payload?.token)
         assertEquals(DaraeiConfig.BASE_URL, payload?.targetUrl)
+    }
+
+    @Test
+    fun parseAuthCallback_supportsVerifiedHttpsAppLinkCodeAndErrors() {
+        val code = "one_time_exchange_code_1234567890"
+        val codePayload = DaraeiConfig.parseAuthCallback(
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code",
+        )
+        assertEquals(code, codePayload?.exchangeCode)
+        assertEquals(null, codePayload?.token)
+        assertEquals(DaraeiConfig.BASE_URL, codePayload?.targetUrl)
+
+        val errPayload = DaraeiConfig.parseAuthCallback(
+            "https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied",
+        )
+        assertEquals("denied", errPayload?.authError)
+        assertEquals(null, errPayload?.token)
+    }
+
+    @Test
+    fun parseAuthCallback_rejectsMalformedOrTooShortToken() {
+        val shortPayload = DaraeiConfig.parseAuthCallback(
+            "daraei://auth-callback#login_token=short",
+        )
+        assertEquals(null, shortPayload?.token)
+        assertEquals("invalid", shortPayload?.authError)
+
+        val injectedPayload = DaraeiConfig.parseAuthCallback(
+            "daraei://auth-callback?token=bad%20token%3Balert(1)",
+        )
+        assertEquals(null, injectedPayload?.token)
+        assertEquals("invalid", injectedPayload?.authError)
+    }
+
+    @Test
+    fun resolveSafeAppUrl_preventsOAuthRedirectLoops() {
+        assertEquals(DaraeiConfig.BASE_URL, DaraeiConfig.resolveSafeAppUrl("/api/auth/google/start"))
+        assertEquals(
+            DaraeiConfig.BASE_URL,
+            DaraeiConfig.resolveSafeAppUrl("https://darayi.clearworks.workers.dev/auth/app-callback"),
+        )
     }
 }
