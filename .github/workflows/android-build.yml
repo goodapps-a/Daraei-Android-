@@ -24,9 +24,14 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build-debug:
     name: Test & Build Debug APK (No Secrets Required)
+    permissions:
+      contents: write
     if: >-
       github.event_name == 'push' ||
       inputs.build_type == 'debug' ||
@@ -152,6 +157,63 @@ jobs:
           name: daraei-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish Debug APK to GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          APK_FILE="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "::error::Built Debug APK not found under app/build/outputs/apk/debug/."
+            exit 1
+          fi
+
+          STAGE_DIR="$(mktemp -d /tmp/daraei-release-XXXXXX)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          ASSET_PATH="$STAGE_DIR/Daraei.apk"
+          cp "$APK_FILE" "$ASSET_PATH"
+
+          CLEAN_VERSION="${VERSION_NAME#v}"
+          if ! [[ "$CLEAN_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::VERSION_NAME '$VERSION_NAME' contains unsupported characters for a GitHub Release tag."
+            exit 1
+          fi
+
+          RELEASE_TAG="v${CLEAN_VERSION}-debug"
+          RELEASE_TITLE="Daraei Man v${CLEAN_VERSION} (Debug)"
+          RELEASE_NOTES="$(printf 'Automated Debug APK build for **Daraei Man**.\n\n- **Version:** %s (code %s)\n- **Commit:** `%s`\n- **Signing mode:** `%s`\n- **Direct APK file:** `Daraei.apk`' "$CLEAN_VERSION" "$VERSION_CODE" "$GITHUB_SHA" "${DEBUG_SIGNING_MODE:-unknown}")"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release '$RELEASE_TAG' already exists. Updating metadata and replacing Daraei.apk asset..."
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --prerelease
+            gh release upload "$RELEASE_TAG" "$ASSET_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            echo "Creating new GitHub Release '$RELEASE_TAG' with Daraei.apk asset..."
+            gh release create "$RELEASE_TAG" "$ASSET_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --prerelease
+          fi
+
+          DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Daraei.apk"
+          echo "Published direct Debug APK: $DIRECT_URL"
+          {
+            echo "### Direct Debug APK Download"
+            echo "- **Release Tag:** \`${RELEASE_TAG}\`"
+            echo "- **Asset:** [\`Daraei.apk\`](${DIRECT_URL})"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-release:
     name: Build Signed Release APK & AAB (Requires Release Secrets)
