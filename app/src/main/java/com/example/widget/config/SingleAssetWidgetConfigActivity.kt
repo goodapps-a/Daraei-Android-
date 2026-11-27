@@ -56,7 +56,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
@@ -72,7 +71,6 @@ import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.model.WatchlistItem
 import com.example.widget.model.WidgetThemeStyle
 import com.example.widget.repository.DaraeiWidgetRepository
-import com.example.widget.ui.AssetIconResolver
 import com.example.widget.ui.SingleAssetWidget
 import com.example.widget.ui.WidgetStateKeys
 import com.example.widget.ui.WidgetUpdateDispatcher
@@ -194,35 +192,33 @@ internal fun AssetPickerIcon(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val fallbackRes = remember(item.id, item.symbol, item.name) {
-        AssetIconResolver.resolveDrawableRes(
+    val initialBitmap = remember(item.id, item.symbol, item.name, item.category) {
+        WidgetIconCache.resolveSiteIconBitmap(
+            context = context,
+            id = item.id,
             symbol = item.symbol,
             name = item.name,
-            id = item.id,
+            category = item.category,
         )
     }
-    val bitmap by produceState<Bitmap?>(
-        initialValue = WidgetIconCache.getCachedBitmap(context, item.id, item.symbol),
+    val bitmap by produceState<Bitmap>(
+        initialValue = initialBitmap,
         key1 = item.id,
     ) {
-        if (value == null) {
-            value = WidgetIconCache.loadOrFetchBitmap(context, item.id, item.symbol)
-        }
+        value = WidgetIconCache.loadOrFetchBitmap(
+            context = context,
+            id = item.id,
+            symbol = item.symbol,
+            name = item.name,
+            category = item.category,
+        )
     }
 
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap!!.asImageBitmap(),
-            contentDescription = item.name,
-            modifier = modifier.clip(CircleShape),
-        )
-    } else {
-        Image(
-            painter = painterResource(fallbackRes),
-            contentDescription = item.name,
-            modifier = modifier,
-        )
-    }
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = item.name,
+        modifier = modifier.clip(CircleShape),
+    )
 }
 
 @Composable

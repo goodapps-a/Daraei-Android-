@@ -14,6 +14,7 @@ val VazirmatnFontFamily = FontFamily(
     Font(R.font.vazirmatn_semibold, FontWeight.SemiBold),
     Font(R.font.vazirmatn_bold, FontWeight.Bold),
     Font(R.font.vazirmatn_extrabold, FontWeight.ExtraBold),
+    Font(R.font.vazirmatn_black, FontWeight.Black),
 )
 
 val DaraeiTypography = Typography(

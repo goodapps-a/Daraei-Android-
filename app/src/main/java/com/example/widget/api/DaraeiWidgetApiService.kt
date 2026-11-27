@@ -44,6 +44,17 @@ class DaraeiWidgetApiService {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val req = chain.request().newBuilder()
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 ${DaraeiConfig.APP_USER_AGENT_MARKER}",
+                )
+                .header("Accept", "application/json, */*")
+                .header("Referer", DaraeiConfig.BASE_URL)
+                .build()
+            chain.proceed(req)
+        }
         .build()
 
     private val endpoints: DaraeiBackendEndpoints by lazy {

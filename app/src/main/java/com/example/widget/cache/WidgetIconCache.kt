@@ -4,10 +4,16 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import androidx.core.content.res.ResourcesCompat
+import com.caverock.androidsvg.SVG
+import com.example.R
 import com.example.config.DaraeiConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,27 +26,94 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Fetches and caches real circular crypto icon PNGs from the Daraei Worker (`/api/crypto-icons?v=7`)
- * so widgets and asset pickers show authentic crypto logos (BTC, ETH, SOL, DOGE, XRP, TON, etc.)
- * matching the live website instead of a generic fallback icon.
+ * Exact Android implementation of the Daraei website's icon pipeline (`src/index.html` —
+ * `assetIcon()`, `goldCoinSvg()`, `goldBarSvg()`, `COUNTRY_FLAGS`, and `getCryptoIcon()`):
+ *
+ * 1. Gold bars & coins (`gold18`, `gold24`, `coin`, `bahar`, `halfcoin`, `quartercoin`,
+ *    `gramcoin`, `silver999`, `gram`/`mesghal`): rendered from the exact site SVG markup via
+ *    AndroidSVG + Vazirmatn Black badge overlay.
+ * 2. Fiat currencies (all 38 `COUNTRY_FLAGS` codes): rendered from the exact bundled repository
+ *    SVGs in `assets/widget_icons/flags/<code>.svg` via AndroidSVG.
+ * 3. Cryptocurrencies: loaded from bundled `assets/widget_icons/crypto/<key>.png` -> on-disk
+ *    cache -> live `/api/crypto-icons?v=7` + `/logos/crypto/<id>.png` using browser-grade headers
+ *    (preventing Cloudflare WAF 403 responses) and following exact `getCryptoIcon()` key priority.
  */
 object WidgetIconCache {
 
     private const val ICON_DIR_NAME = "widget_icons"
     private const val MAP_FILE_NAME = "crypto_icons_map.json"
     private const val MAP_TTL_MS = 24L * 60L * 60L * 1000L
-    private const val ICON_SIZE_PX = 96
+    private const val ICON_SIZE_PX = 108
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val req = chain.request().newBuilder()
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 ${DaraeiConfig.APP_USER_AGENT_MARKER}",
+                    )
+                    .header("Accept", "image/avif,image/webp,image/png,image/svg+xml,application/json,*/*")
+                    .header("Referer", DaraeiConfig.BASE_URL)
+                    .build()
+                chain.proceed(req)
+            }
             .build()
     }
 
     private val memoryCache = ConcurrentHashMap<String, Bitmap>()
+    private val renderedSiteIconCache = ConcurrentHashMap<String, Bitmap>()
+
     @Volatile
     private var cachedIconUrls: Map<String, String>? = null
+
+    /**
+     * Exact 38-country `COUNTRY_FLAGS` map verbatim from `src/index.html`.
+     */
+    private val COUNTRY_FLAGS: Map<String, String> = mapOf(
+        "usd" to "us", "dollar" to "us",
+        "eur" to "eu", "euro" to "eu",
+        "gbp" to "gb", "pound" to "gb",
+        "aed" to "ae", "dirham" to "ae",
+        "try" to "tr", "lira" to "tr",
+        "cny" to "cn", "yuan" to "cn", "rmb" to "cn",
+        "cad" to "ca",
+        "aud" to "au",
+        "chf" to "ch",
+        "sar" to "sa",
+        "qar" to "qa",
+        "kwd" to "kw",
+        "omr" to "om",
+        "iqd" to "iq",
+        "afn" to "af",
+        "rub" to "ru",
+        "inr" to "in",
+        "jpy" to "jp", "yen" to "jp",
+        "irr" to "ir", "irt" to "ir", "toman" to "ir", "rial" to "ir",
+        "bhd" to "bh",
+        "myr" to "my",
+        "sgd" to "sg",
+        "thb" to "th",
+        "krw" to "kr",
+        "sek" to "se",
+        "nok" to "no",
+        "dkk" to "dk",
+        "nzd" to "nz",
+        "hkd" to "hk",
+        "brl" to "br",
+        "azn" to "az",
+        "amd" to "am",
+        "gel" to "ge",
+        "kzt" to "kz",
+        "uzs" to "uz",
+        "tmt" to "tm",
+        "tjs" to "tj",
+        "kgs" to "kg",
+    )
+
+    private val BUNDLED_FLAG_CODES: Set<String> = COUNTRY_FLAGS.values.toSet()
 
     private fun iconDir(context: Context): File {
         return File(context.applicationContext.cacheDir, ICON_DIR_NAME).apply { mkdirs() }
@@ -50,18 +123,121 @@ object WidgetIconCache {
         return raw.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "")
     }
 
-    /**
-     * Synchronous fast-path read for RemoteViews / Glance widget rendering.
-     * Checks in-memory LRU and on-disk PNG cache. Returns null for fiat/gold or uncached coins.
-     */
-    fun getCachedBitmap(context: Context, id: String?, symbol: String?): Bitmap? {
-        val candidates = listOfNotNull(id, symbol)
-            .map { safeKey(it) }
-            .filter { it.isNotEmpty() }
-            .distinct()
+    private fun normalizeCryptoName(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+    }
 
+    private fun resolveFlagCountryCode(id: String?, symbol: String?): String? {
+        val candidates = listOfNotNull(id, symbol).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        for (key in candidates) {
+            COUNTRY_FLAGS[key]?.let { return it }
+            val stripped = key.replace(Regex("(?:_irr_free|_irr|-irr)$"), "")
+            COUNTRY_FLAGS[stripped]?.let { return it }
+            if (stripped.length == 2 && stripped in BUNDLED_FLAG_CODES) return stripped
+        }
+        return null
+    }
+
+    private fun isMetalAsset(id: String, category: String?): Boolean {
+        val cat = category?.trim()?.lowercase().orEmpty()
+        return cat == "gold" ||
+            id.contains("gold") ||
+            id.contains("coin") ||
+            id == "gram" ||
+            id.contains("silver") ||
+            id == "bahar" ||
+            id == "quarter" ||
+            id == "quartercoin" ||
+            id == "rob" ||
+            id == "mesghal"
+    }
+
+    /**
+     * Synchronous, guaranteed non-null site-faithful bitmap resolver for widgets and Compose pickers.
+     * Matches `assetIcon(a)` from `src/index.html` exactly:
+     * 1) Gold bars / Silver bars / Gold coins (exact SVG + Vazirmatn Black badge)
+     * 2) Fiat flags (exact bundled repo SVG from `assets/widget_icons/flags/<code>.svg`)
+     * 3) Crypto logos (bundled repo PNG -> disk cache PNG -> clean circular monogram fallback)
+     */
+    fun resolveSiteIconBitmap(
+        context: Context,
+        id: String?,
+        symbol: String? = null,
+        name: String? = null,
+        category: String? = null,
+        sizePx: Int = ICON_SIZE_PX,
+    ): Bitmap {
+        val cleanId = id?.trim()?.lowercase().orEmpty()
+        val cleanSym = symbol?.trim()?.lowercase().orEmpty()
+
+        // 1. Gold Bars & Gold Coins — exact site SVGs
+        if (isMetalAsset(cleanId, category)) {
+            val metalKey = "metal_${cleanId}_$sizePx"
+            renderedSiteIconCache[metalKey]?.let { if (!it.isRecycled) return it }
+            val bmp = renderMetalIconBitmap(context, cleanId, sizePx)
+            renderedSiteIconCache[metalKey] = bmp
+            return bmp
+        }
+
+        // 2. Fiat country flags — exact bundled repo SVGs
+        val flagCode = resolveFlagCountryCode(cleanId, cleanSym)
+        if (flagCode != null) {
+            val flagKey = "flag_${flagCode}_$sizePx"
+            renderedSiteIconCache[flagKey]?.let { if (!it.isRecycled) return it }
+            val rendered = renderBundledFlagSvg(context, flagCode, sizePx)
+            if (rendered != null) {
+                renderedSiteIconCache[flagKey] = rendered
+                return rendered
+            }
+        }
+
+        // 3. Crypto icon — bundled repo PNG or cached live PNG
+        getCachedBitmap(context, cleanId, cleanSym, name)?.let { cached ->
+            if (cached.width == sizePx && cached.height == sizePx) return cached
+            return Bitmap.createScaledBitmap(cached, sizePx, sizePx, true)
+        }
+
+        // 4. Clean circular letter badge fallback (matching `handleFlagImgError` in `src/index.html`)
+        val label = (symbol?.takeIf { it.isNotBlank() } ?: id ?: name ?: "?")
+            .trim()
+            .take(3)
+            .uppercase()
+        val fallbackKey = "fallback_${label}_$sizePx"
+        renderedSiteIconCache[fallbackKey]?.let { if (!it.isRecycled) return it }
+        val fallback = renderLetterFallbackBitmap(context, label, sizePx)
+        renderedSiteIconCache[fallbackKey] = fallback
+        return fallback
+    }
+
+    /**
+     * Synchronous fast-path read for crypto PNG bitmaps:
+     * checks in-memory cache -> bundled repo `assets/widget_icons/crypto/<key>.png` -> disk cache.
+     */
+    fun getCachedBitmap(
+        context: Context,
+        id: String?,
+        symbol: String?,
+        name: String? = null,
+    ): Bitmap? {
+        val candidates = buildCandidateKeys(id, symbol, name)
         for (key in candidates) {
             memoryCache[key]?.let { if (!it.isRecycled) return it }
+
+            // Check bundled GitHub repo PNG in assets/widget_icons/crypto/
+            val bundled = runCatching {
+                context.applicationContext.assets.open("widget_icons/crypto/$key.png").use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+            }.getOrNull()
+            if (bundled != null) {
+                val circular = toCircularBitmap(bundled, ICON_SIZE_PX)
+                if (circular !== bundled) bundled.recycle()
+                memoryCache[key] = circular
+                return circular
+            }
+
+            // Check on-disk cache downloaded from live Worker
             val file = File(iconDir(context), "$key.png")
             if (file.exists() && file.length() > 0L) {
                 val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
@@ -75,8 +251,7 @@ object WidgetIconCache {
     }
 
     /**
-     * Ensures `/api/crypto-icons?v=7` map is loaded and downloads circular PNG icons for the
-     * requested `(id, symbol)` pairs into disk + memory cache.
+     * Prefetches missing crypto icons from `/api/crypto-icons?v=7` and `/logos/crypto/<id>.png`.
      */
     suspend fun prefetchIcons(
         context: Context,
@@ -84,43 +259,97 @@ object WidgetIconCache {
     ) = withContext(Dispatchers.IO) {
         if (assets.isEmpty()) return@withContext
         val urlMap = loadOrFetchIconMap(context)
-        if (urlMap.isEmpty()) return@withContext
 
         for ((rawId, rawSymbol) in assets) {
-            val idKey = safeKey(rawId)
-            val symKey = safeKey(rawSymbol)
-            val targetKey = when {
-                idKey.isNotEmpty() && urlMap.containsKey(idKey) -> idKey
-                symKey.isNotEmpty() && urlMap.containsKey(symKey) -> symKey
-                else -> continue
+            val cleanId = rawId.trim().lowercase()
+            if (isMetalAsset(cleanId, null) || resolveFlagCountryCode(cleanId, rawSymbol) != null) {
+                continue
             }
-            if (getCachedBitmap(context, targetKey, null) != null) continue
-            val rawUrl = urlMap[targetKey] ?: continue
-            downloadAndCacheCircularIcon(context, targetKey, rawUrl)
+            if (getCachedBitmap(context, rawId, rawSymbol) != null) continue
+
+            val candidates = buildCandidateKeys(rawId, rawSymbol, null)
+            val matchedKey = candidates.firstOrNull { urlMap.containsKey(it) }
+            if (matchedKey != null) {
+                val rawUrl = urlMap[matchedKey]
+                if (!rawUrl.isNullOrBlank()) {
+                    val bmp = downloadAndCacheIcon(context, safeKey(rawId).ifEmpty { matchedKey }, rawUrl)
+                    if (bmp != null) continue
+                }
+            }
+
+            // Direct site fallback: https://darayi.clearworks.workers.dev/logos/crypto/<id>.png
+            val directKey = safeKey(rawId).ifEmpty { safeKey(rawSymbol) }
+            if (directKey.isNotEmpty()) {
+                downloadAndCacheIcon(
+                    context = context,
+                    key = directKey,
+                    rawUrl = "/logos/crypto/$directKey.png",
+                )
+            }
         }
     }
 
     /**
-     * Loads or fetches a single icon bitmap asynchronously (used by Compose asset pickers).
+     * Loads or fetches a single asset icon asynchronously (used by Compose asset pickers).
      */
     suspend fun loadOrFetchBitmap(
         context: Context,
         id: String?,
         symbol: String?,
-    ): Bitmap? {
-        getCachedBitmap(context, id, symbol)?.let { return it }
-        return withContext(Dispatchers.IO) {
-            val urlMap = loadOrFetchIconMap(context)
-            val idKey = id?.let(::safeKey).orEmpty()
-            val symKey = symbol?.let(::safeKey).orEmpty()
-            val targetKey = when {
-                idKey.isNotEmpty() && urlMap.containsKey(idKey) -> idKey
-                symKey.isNotEmpty() && urlMap.containsKey(symKey) -> symKey
-                else -> return@withContext null
-            }
-            val rawUrl = urlMap[targetKey] ?: return@withContext null
-            downloadAndCacheCircularIcon(context, targetKey, rawUrl)
+        name: String? = null,
+        category: String? = null,
+    ): Bitmap {
+        val cleanId = id?.trim()?.lowercase().orEmpty()
+        if (isMetalAsset(cleanId, category) || resolveFlagCountryCode(cleanId, symbol) != null) {
+            return resolveSiteIconBitmap(context, id, symbol, name, category)
         }
+        getCachedBitmap(context, id, symbol, name)?.let { return it }
+
+        withContext(Dispatchers.IO) {
+            val urlMap = loadOrFetchIconMap(context)
+            val candidates = buildCandidateKeys(id, symbol, name)
+            val matchedKey = candidates.firstOrNull { urlMap.containsKey(it) }
+            val storeKey = safeKey(id.orEmpty()).ifEmpty { matchedKey ?: safeKey(symbol.orEmpty()) }
+            if (matchedKey != null && storeKey.isNotEmpty()) {
+                val rawUrl = urlMap[matchedKey]
+                if (!rawUrl.isNullOrBlank()) {
+                    val downloaded = downloadAndCacheIcon(context, storeKey, rawUrl)
+                    if (downloaded != null) return@withContext
+                }
+            }
+            if (storeKey.isNotEmpty()) {
+                downloadAndCacheIcon(context, storeKey, "/logos/crypto/$storeKey.png")
+            }
+        }
+        return resolveSiteIconBitmap(context, id, symbol, name, category)
+    }
+
+    /**
+     * Exact key priority matching `getCryptoIcon()` in `src/index.html`:
+     * 1) asset.id
+     * 2) normalized name / id
+     * 3) stripped multiplier prefixes (`1000...`, `1m...`, `ok...`)
+     * 4) asset.symbol
+     */
+    private fun buildCandidateKeys(id: String?, symbol: String?, name: String?): List<String> {
+        val out = LinkedHashSet<String>()
+        val idKey = id?.let(::safeKey).orEmpty()
+        val symKey = symbol?.let(::safeKey).orEmpty()
+        val nameNorm = normalizeCryptoName(name)
+        val idNorm = normalizeCryptoName(id)
+
+        if (idKey.isNotEmpty()) out.add(idKey)
+        if (nameNorm.isNotEmpty()) out.add(nameNorm)
+        if (idNorm.isNotEmpty()) out.add(idNorm)
+
+        val refKey = idKey.ifEmpty { symKey }
+        if (refKey.isNotEmpty()) {
+            val stripped = refKey.replace(Regex("^(?:1000+|1m)"), "")
+            if (stripped.isNotEmpty() && stripped != refKey) out.add(stripped)
+            if (refKey.startsWith("ok") && refKey.length > 3) out.add(refKey.substring(2))
+        }
+        if (symKey.isNotEmpty()) out.add(symKey)
+        return out.toList()
     }
 
     private fun loadOrFetchIconMap(context: Context): Map<String, String> {
@@ -157,7 +386,6 @@ object WidgetIconCache {
             }
         }
 
-        // Fallback to stale disk map if network failed
         if (mapFile.exists()) {
             val parsed = parseIconMap(runCatching { mapFile.readText() }.getOrNull())
             if (parsed.isNotEmpty()) {
@@ -184,7 +412,7 @@ object WidgetIconCache {
         return result
     }
 
-    private fun downloadAndCacheCircularIcon(
+    private fun downloadAndCacheIcon(
         context: Context,
         key: String,
         rawUrl: String,
@@ -202,8 +430,7 @@ object WidgetIconCache {
             }
         }.getOrNull() ?: return null
 
-        val source = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
-            ?: return null
+        val source = decodeImageOrSvg(bytes, ICON_SIZE_PX) ?: return null
         val circular = toCircularBitmap(source, ICON_SIZE_PX)
         if (circular !== source) {
             source.recycle()
@@ -219,6 +446,204 @@ object WidgetIconCache {
         return circular
     }
 
+    private fun decodeImageOrSvg(bytes: ByteArray, sizePx: Int): Bitmap? {
+        val head = String(bytes.take(64).toByteArray()).trimStart()
+        if (head.startsWith("<svg") || head.startsWith("<?xml")) {
+            return renderSvgStringToBitmap(String(bytes, Charsets.UTF_8), sizePx)
+        }
+        return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+    }
+
+    private fun renderBundledFlagSvg(context: Context, code: String, sizePx: Int): Bitmap? {
+        return runCatching {
+            context.applicationContext.assets.open("widget_icons/flags/$code.svg").use { stream ->
+                val svg = SVG.getFromInputStream(stream)
+                renderSvgToCircularBitmap(svg, sizePx)
+            }
+        }.getOrNull()
+    }
+
+    private fun renderSvgStringToBitmap(svgMarkup: String, sizePx: Int): Bitmap? {
+        return runCatching {
+            val svg = SVG.getFromString(svgMarkup)
+            val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            svg.setDocumentWidth(sizePx.toFloat())
+            svg.setDocumentHeight(sizePx.toFloat())
+            svg.renderToCanvas(canvas)
+            bitmap
+        }.getOrNull()
+    }
+
+    private fun renderSvgToCircularBitmap(svg: SVG, sizePx: Int): Bitmap {
+        val raw = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(raw)
+        svg.setDocumentWidth(sizePx.toFloat())
+        svg.setDocumentHeight(sizePx.toFloat())
+        svg.renderToCanvas(canvas)
+        val circular = toCircularBitmap(raw, sizePx)
+        if (circular !== raw) raw.recycle()
+        return circular
+    }
+
+    /**
+     * Renders the EXACT `goldCoinSvg` and `goldBarSvg` from `src/index.html` via AndroidSVG,
+     * then draws any badge text (`18K`, `24K`, `999`, `½`, `¼`, `1g`, `مثقال`) with authentic
+     * Vazirmatn Black (900) so Persian & numeric labels match the live site 1:1.
+     */
+    private fun renderMetalIconBitmap(context: Context, id: String, sizePx: Int): Bitmap {
+        val isCoin = id == "coin" || id == "bahar" || id == "halfcoin" ||
+            id == "quartercoin" || id == "quarter" || id == "rob" || id == "gramcoin"
+
+        val coinBadge = when (id) {
+            "halfcoin" -> "½"
+            "quartercoin", "quarter", "rob" -> "¼"
+            "gramcoin" -> "1g"
+            else -> ""
+        }
+        val isSilver = id == "silver999" || id.contains("silver")
+        val barLabel = when {
+            isSilver -> "999"
+            id == "gold18" -> "18K"
+            id == "gold24" -> "24K"
+            id == "mesghal" || id == "gram" -> "مثقال"
+            else -> "999.9"
+        }
+
+        val svgMarkup = if (isCoin) {
+            buildExactGoldCoinSvg(hasBadge = coinBadge.isNotEmpty())
+        } else {
+            buildExactGoldBarSvg(isSilver = isSilver)
+        }
+
+        val bitmap = renderSvgStringToBitmap(svgMarkup, sizePx)
+            ?: Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val blackFont = runCatching {
+            ResourcesCompat.getFont(context, R.font.vazirmatn_black)
+        }.getOrNull() ?: Typeface.DEFAULT_BOLD
+
+        if (isCoin && coinBadge.isNotEmpty()) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = blackFont
+                color = 0xFF78350F.toInt()
+                textAlign = Paint.Align.CENTER
+                textSize = sizePx * (if (coinBadge.length > 2) 7f else 9f) / 36f
+            }
+            canvas.drawText(coinBadge, sizePx * 0.5f, sizePx * (21.5f / 36f), paint)
+        } else if (!isCoin) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = blackFont
+                color = if (isSilver) 0xFF475569.toInt() else 0xFF854D0E.toInt()
+                textAlign = Paint.Align.CENTER
+                textSize = sizePx * (if (barLabel.length > 3) 2.5f else 3.0f) / 36f
+            }
+            canvas.drawText(barLabel, sizePx * 0.5f, sizePx * (16.7f / 36f), paint)
+        }
+        return bitmap
+    }
+
+    private fun buildExactGoldCoinSvg(hasBadge: Boolean): String {
+        val centerOrnament = if (hasBadge) {
+            ""
+        } else {
+            """
+            <path d="M18 11.5v13M11.5 18h13M13.4 13.4l9.2 9.2M13.4 22.6l9.2-9.2" stroke="#78350f" stroke-width="0.85" stroke-linecap="round" opacity="0.45"/>
+            <circle cx="18" cy="18" r="2.8" fill="#fef08a" stroke="#854d0e" stroke-width="0.7"/>
+            """.trimIndent()
+        }
+        return """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <defs>
+                <linearGradient id="gc_rim" x1="3" y1="3" x2="33" y2="33" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#fef9c3"/>
+                  <stop offset="40%" stop-color="#eab308"/>
+                  <stop offset="100%" stop-color="#854d0e"/>
+                </linearGradient>
+                <linearGradient id="gc_face" x1="5" y1="5" x2="31" y2="31" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#fef08a"/>
+                  <stop offset="30%" stop-color="#eab308"/>
+                  <stop offset="70%" stop-color="#ca8a04"/>
+                  <stop offset="100%" stop-color="#a16207"/>
+                </linearGradient>
+              </defs>
+              <circle cx="18" cy="18.5" r="15" fill="#000000" opacity="0.12"/>
+              <circle cx="18" cy="18" r="15" fill="url(#gc_rim)"/>
+              <circle cx="18" cy="18" r="13.5" stroke="#ffffff" stroke-width="0.7" stroke-dasharray="1 1.5" opacity="0.6"/>
+              <circle cx="18" cy="18" r="12.5" fill="url(#gc_face)"/>
+              <circle cx="18" cy="18" r="9.5" stroke="#78350f" stroke-width="0.7" stroke-dasharray="0.6 1.2" opacity="0.55"/>
+              $centerOrnament
+              <path d="M8 14A12 12 0 0 1 18 6" stroke="#ffffff" stroke-width="1" stroke-linecap="round" opacity="0.7"/>
+            </svg>
+        """.trimIndent()
+    }
+
+    private fun buildExactGoldBarSvg(isSilver: Boolean): String {
+        val g1 = if (isSilver) "#ffffff" else "#fffbeb"
+        val g2 = if (isSilver) "#e2e8f0" else "#fde047"
+        val g3 = if (isSilver) "#94a3b8" else "#eab308"
+        val f1 = if (isSilver) "#94a3b8" else "#ca8a04"
+        val f2 = if (isSilver) "#475569" else "#854d0e"
+        return """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <defs>
+                <linearGradient id="gb_t" x1="8" y1="9" x2="28" y2="20" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="$g1"/>
+                  <stop offset="40%" stop-color="$g2"/>
+                  <stop offset="100%" stop-color="$g3"/>
+                </linearGradient>
+                <linearGradient id="gb_f" x1="4" y1="19" x2="32" y2="28" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="$g3"/>
+                  <stop offset="60%" stop-color="$f1"/>
+                  <stop offset="100%" stop-color="$f2"/>
+                </linearGradient>
+                <linearGradient id="gb_s" x1="4" y1="16" x2="9" y2="28" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="$f1"/>
+                  <stop offset="100%" stop-color="$f2"/>
+                </linearGradient>
+              </defs>
+              <ellipse cx="18" cy="28" rx="13" ry="3" fill="#000000" opacity="0.12"/>
+              <polygon points="4,20 32,20 29,27 7,27" fill="url(#gb_f)"/>
+              <polygon points="4,20 7,27 7,16 9,12" fill="url(#gb_s)"/>
+              <polygon points="9,11 27,11 32,20 4,20" fill="url(#gb_t)"/>
+              <line x1="9" y1="11" x2="27" y2="11" stroke="#ffffff" stroke-width="1" stroke-linecap="round" opacity="0.75"/>
+              <line x1="4" y1="20" x2="32" y2="20" stroke="#ffffff" stroke-width="0.8" opacity="0.55"/>
+              <rect x="13.5" y="13.5" width="9" height="4" rx="1" fill="$f1" opacity="0.35"/>
+            </svg>
+        """.trimIndent()
+    }
+
+    private fun renderLetterFallbackBitmap(context: Context, label: String, sizePx: Int): Bitmap {
+        val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val radius = sizePx / 2f
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF334155.toInt()
+        }
+        canvas.drawCircle(radius, radius, radius, bgPaint)
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = sizePx * 0.04f
+            color = 0x44FFFFFF
+        }
+        canvas.drawCircle(radius, radius, radius - borderPaint.strokeWidth / 2f, borderPaint)
+
+        val font = runCatching {
+            ResourcesCompat.getFont(context, R.font.vazirmatn_bold)
+        }.getOrNull() ?: Typeface.DEFAULT_BOLD
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = font
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = sizePx * if (label.length >= 3) 0.30f else 0.38f
+        }
+        val fm = textPaint.fontMetrics
+        val baseline = radius - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(label, radius, baseline, textPaint)
+        return output
+    }
+
     private fun toCircularBitmap(source: Bitmap, sizePx: Int): Bitmap {
         val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
@@ -227,7 +652,7 @@ object WidgetIconCache {
         canvas.drawCircle(radius, radius, radius, paint)
         paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
         val srcRect = Rect(0, 0, source.width, source.height)
-        val dstRect = Rect(0, 0, sizePx, sizePx)
+        val dstRect = RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat())
         canvas.drawBitmap(source, srcRect, dstRect, paint)
         return output
     }

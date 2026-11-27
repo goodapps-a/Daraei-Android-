@@ -12,7 +12,8 @@ sealed interface NavigationAction {
 
     /**
      * Open in Chrome Custom Tabs for OAuth providers (e.g., Google Sign-In) because Google blocks
-     * OAuth inside embedded WebViews (403 disallowed_useragent).
+     * OAuth inside embedded WebViews (403 disallowed_useragent) and the OAuth state cookie must
+     * stay inside Chrome Custom Tabs from `/api/auth/google/start` through callback.
      */
     data class OpenOAuthInCustomTab(val url: String) : NavigationAction
 
@@ -56,6 +57,13 @@ object WebViewNavigationPolicy {
 
         val host = parsed.host?.lowercase() ?: return NavigationAction.Block
 
+        // Intercept Daraei's Google OAuth start endpoint BEFORE the WebView loads it so the
+        // `oauth_state` cookie is created inside Chrome Custom Tabs and `?app=android` informs the
+        // Worker to redirect back to `daraei://auth-callback#login_token=...`.
+        if (scheme == "https" && isAllowedHost(host, allowedHosts) && isGoogleAuthStartPath(parsed.path)) {
+            return NavigationAction.OpenOAuthInCustomTab(appendAndroidAppParam(trimmed))
+        }
+
         // Keep trusted Daraei HTTPS pages inside the WebView
         if (scheme == "https" && isAllowedHost(host, allowedHosts)) {
             return NavigationAction.LoadInWebView
@@ -68,6 +76,17 @@ object WebViewNavigationPolicy {
 
         // All other external links open cleanly in Custom Tabs
         return NavigationAction.OpenExternalInCustomTab(trimmed)
+    }
+
+    private fun isGoogleAuthStartPath(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        return path.lowercase().startsWith(DaraeiConfig.GOOGLE_AUTH_START_PATH)
+    }
+
+    private fun appendAndroidAppParam(url: String): String {
+        if (url.contains("app=android")) return url
+        val separator = if (url.contains("?")) "&" else "?"
+        return "${url}${separator}app=android"
     }
 
     private fun isAllowedHost(host: String, allowedHosts: Set<String>): Boolean {

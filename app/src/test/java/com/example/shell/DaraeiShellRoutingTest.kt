@@ -62,6 +62,15 @@ class DaraeiShellRoutingTest {
     }
 
     @Test
+    fun navigationPolicy_interceptsDaraeiGoogleStartForCustomTabWithAndroidFlag() {
+        val action = WebViewNavigationPolicy.decide("https://darayi.clearworks.workers.dev/api/auth/google/start")
+        assertEquals(
+            NavigationAction.OpenOAuthInCustomTab("https://darayi.clearworks.workers.dev/api/auth/google/start?app=android"),
+            action,
+        )
+    }
+
+    @Test
     fun navigationPolicy_routesExternalWebsiteToCustomTab() {
         val action = WebViewNavigationPolicy.decide("https://tgju.org/")
         assertTrue(action is NavigationAction.OpenExternalInCustomTab)

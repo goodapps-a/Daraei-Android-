@@ -3,18 +3,14 @@ package com.example.widget.ui
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.util.TypedValue
-import android.widget.RemoteViews
 import androidx.annotation.ColorInt
 import androidx.annotation.DrawableRes
-import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.glance.GlanceModifier
 import androidx.glance.ImageProvider
-import androidx.glance.appwidget.AndroidRemoteViews
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.updateAll
@@ -31,14 +27,6 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-internal enum class VazirmatnWeight {
-    REGULAR,
-    MEDIUM,
-    SEMIBOLD,
-    BOLD,
-    EXTRABOLD,
-}
 
 internal object WidgetStateKeys {
     val THEME_STYLE = stringPreferencesKey("widget_theme_style")
@@ -77,9 +65,11 @@ internal data class WidgetPalette(
     @ColorInt val textSecondaryArgb: Int,
     @ColorInt val positiveGreenArgb: Int,
     @ColorInt val negativeRedArgb: Int,
-    val pillPositiveBg: ColorProvider,
-    val pillNegativeBg: ColorProvider,
-    val offlineBadgeBg: ColorProvider,
+    @ColorInt val pillPositiveFillArgb: Int,
+    @ColorInt val pillPositiveStrokeArgb: Int,
+    @ColorInt val pillNegativeFillArgb: Int,
+    @ColorInt val pillNegativeStrokeArgb: Int,
+    @ColorInt val offlineBadgeBgArgb: Int,
     @ColorInt val offlineBadgeTextArgb: Int,
 )
 
@@ -112,9 +102,11 @@ internal object WidgetThemePalettes {
                 textSecondaryArgb = 0xFF64748B.toInt(),
                 positiveGreenArgb = 0xFF059669.toInt(),
                 negativeRedArgb = 0xFFDC2626.toInt(),
-                pillPositiveBg = ColorProvider(Color(0x1F10B981)),
-                pillNegativeBg = ColorProvider(Color(0x1FEF4444)),
-                offlineBadgeBg = ColorProvider(Color(0xFFFEF3C7)),
+                pillPositiveFillArgb = 0x1F10B981,
+                pillPositiveStrokeArgb = 0x4D10B981,
+                pillNegativeFillArgb = 0x1FEF4444,
+                pillNegativeStrokeArgb = 0x4DEF4444,
+                offlineBadgeBgArgb = 0xFFFEF3C7.toInt(),
                 offlineBadgeTextArgb = 0xFFB45309.toInt(),
             )
 
@@ -132,10 +124,12 @@ internal object WidgetThemePalettes {
                 textPrimaryArgb = 0xFFF8FAFC.toInt(),
                 textSecondaryArgb = 0xFF94A3B8.toInt(),
                 positiveGreenArgb = 0xFF4ADE80.toInt(),
-                negativeRedArgb = 0xFFF43F5E.toInt(),
-                pillPositiveBg = ColorProvider(Color(0x2E10B981)),
-                pillNegativeBg = ColorProvider(Color(0x33F43F5E)),
-                offlineBadgeBg = ColorProvider(Color(0xFF451A03)),
+                negativeRedArgb = 0xFFFB7185.toInt(),
+                pillPositiveFillArgb = 0x2610B981,
+                pillPositiveStrokeArgb = 0x5510B981,
+                pillNegativeFillArgb = 0x2BF43F5E,
+                pillNegativeStrokeArgb = 0x59F43F5E,
+                offlineBadgeBgArgb = 0xFF451A03.toInt(),
                 offlineBadgeTextArgb = 0xFFFBBF24.toInt(),
             )
 
@@ -147,14 +141,16 @@ internal object WidgetThemePalettes {
                     rowBgColor = ColorProvider(if (darkWallpaper) Color(0x66243045) else Color(0x80FFFFFF)),
                     rowBgDrawable = R.drawable.bg_widget_liquid_glass_row,
                     divider = ColorProvider(if (darkWallpaper) Color(0x45FFFFFF) else Color(0x330F172A)),
-                    dividerArgb = if (darkWallpaper) 0x45FFFFFF.toInt() else 0x330F172A.toInt(),
+                    dividerArgb = if (darkWallpaper) 0x45FFFFFF else 0x330F172A,
                     textPrimaryArgb = if (darkWallpaper) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt(),
                     textSecondaryArgb = if (darkWallpaper) 0xFFCBD5E1.toInt() else 0xFF475569.toInt(),
                     positiveGreenArgb = if (darkWallpaper) 0xFF4ADE80.toInt() else 0xFF047857.toInt(),
                     negativeRedArgb = if (darkWallpaper) 0xFFFB7185.toInt() else 0xFFDC2626.toInt(),
-                    pillPositiveBg = ColorProvider(Color(0x3D10B981)),
-                    pillNegativeBg = ColorProvider(Color(0x3DF43F5E)),
-                    offlineBadgeBg = ColorProvider(Color(0xCCFEF3C7)),
+                    pillPositiveFillArgb = 0x3310B981,
+                    pillPositiveStrokeArgb = 0x6610B981,
+                    pillNegativeFillArgb = 0x33F43F5E,
+                    pillNegativeStrokeArgb = 0x66F43F5E,
+                    offlineBadgeBgArgb = 0xCCFEF3C7.toInt(),
                     offlineBadgeTextArgb = 0xFF92400E.toInt(),
                 )
             }
@@ -162,36 +158,6 @@ internal object WidgetThemePalettes {
             WidgetThemeStyle.SYSTEM -> error("Unreachable after resolving SYSTEM")
         }
     }
-}
-
-/**
- * Renders text inside Jetpack Glance widgets with the exact Vazirmatn font weight file
- * (Regular 400, Medium 500, SemiBold 600, Bold 700, ExtraBold 800) matching the Daraei website.
- */
-@Composable
-internal fun VazirmatnWidgetText(
-    context: Context,
-    text: String,
-    @ColorInt colorArgb: Int,
-    sizeSp: Float,
-    weight: VazirmatnWeight = VazirmatnWeight.REGULAR,
-    multiline: Boolean = false,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    val layoutRes = when {
-        multiline -> R.layout.widget_vazirmatn_text_multiline
-        weight == VazirmatnWeight.EXTRABOLD -> R.layout.widget_vazirmatn_text_extrabold
-        weight == VazirmatnWeight.BOLD -> R.layout.widget_vazirmatn_text_bold
-        weight == VazirmatnWeight.SEMIBOLD -> R.layout.widget_vazirmatn_text_semibold
-        weight == VazirmatnWeight.MEDIUM -> R.layout.widget_vazirmatn_text_medium
-        else -> R.layout.widget_vazirmatn_text
-    }
-    val rv = RemoteViews(context.packageName, layoutRes).apply {
-        setTextViewText(R.id.widget_vazirmatn_text, text)
-        setTextColor(R.id.widget_vazirmatn_text, colorArgb)
-        setTextViewTextSize(R.id.widget_vazirmatn_text, TypedValue.COMPLEX_UNIT_SP, sizeSp)
-    }
-    AndroidRemoteViews(remoteViews = rv, modifier = modifier)
 }
 
 internal fun GlanceModifier.applyCardBackground(palette: WidgetPalette): GlanceModifier {

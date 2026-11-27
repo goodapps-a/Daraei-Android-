@@ -7,7 +7,7 @@
     <string name="retry_button">تلاش مجدد</string>
     <string name="open_in_browser">باز کردن در مرورگر</string>
     <string name="error_page_title">خطا در بارگذاری صفحه</string>
-    <string name="error_page_subtitle">در حال حاضر امکان برقراری ارتباط با سرور دارایی من وجود ندارد.</string>
+    <string name="error_page_subtitle">در حال حاضر امکان برقراری ارتباط با سرور Daraei Man وجود ندارد.</string>
     <string name="external_link_error">برنامه‌ای برای باز کردن این لینک روی دستگاه پیدا نشد.</string>
     <string name="download_started">دانلود فایل آغاز شد…</string>
     <string name="download_failed">خطا در شروع دانلود فایل.</string>
@@ -20,7 +20,7 @@
     <string name="widget_featured_label">ارزهای منتخب</string>
     <string name="widget_featured_desc">نمایش قیمت لحظه‌ای و درصد تغییر ارزهای منتخب داشبورد</string>
 
-    <string name="widget_portfolio_label">سبد دارایی من</string>
+    <string name="widget_portfolio_label">سبد Daraei Man</string>
     <string name="widget_portfolio_desc">نمایش ارزش کل، سود و زیان پرتفوی و دارایی‌های خریداری‌شده</string>
 
     <string name="widget_single_asset_label">تک ارز</string>
@@ -54,7 +54,7 @@
 
     <!-- Widget Config Screens -->
     <string name="config_featured_title">تنظیم ظاهر ارزهای منتخب</string>
-    <string name="config_portfolio_title">تنظیم ظاهر سبد دارایی من</string>
+    <string name="config_portfolio_title">تنظیم ظاهر سبد Daraei Man</string>
     <string name="config_single_title">تنظیم ویجت تک ارز</string>
     <string name="config_custom_title">تنظیم ویجت ارزهای دلخواه</string>
     <string name="config_search_hint">جستجوی نام یا نماد ارز…</string>

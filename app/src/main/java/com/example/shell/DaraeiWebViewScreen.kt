@@ -122,12 +122,38 @@ fun DaraeiWebViewScreen(
     // Local exact CoinSplash v3 state: plays immediately from local assets and holds cleanly on
     // its final resting frame until the live website finishes loading.
     var isInitialSiteReady by remember { mutableStateOf(false) }
+    var splashFirstFrameDrawn by remember { mutableStateOf(false) }
+    var mainWebViewLoadStarted by remember { mutableStateOf(false) }
     var splashReachedEnd by remember { mutableStateOf(false) }
     var showLocalSplash by remember { mutableStateOf(true) }
 
-    LaunchedEffect(Unit) {
-        DaraeiWidgetSyncWorker.schedulePeriodicSync(context)
-        DaraeiWidgetSyncWorker.enqueueImmediateSync(context)
+    // Wait briefly until the 3D coin is smoothly mid-flight before loading the heavy main WebView
+    // so Chromium's shared GPU/renderer thread never stalls mid-splash.
+    LaunchedEffect(splashFirstFrameDrawn, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (mainWebViewLoadStarted) return@LaunchedEffect
+        if (!splashFirstFrameDrawn) {
+            delay(450L)
+        } else {
+            delay(350L)
+        }
+        if (!mainWebViewLoadStarted) {
+            mainWebViewLoadStarted = true
+            wv.loadUrl(targetUrl)
+        }
+    }
+
+    // Defer background widget sync and heavy localStorage parsing until AFTER the splash fades out
+    LaunchedEffect(showLocalSplash) {
+        if (!showLocalSplash) {
+            DaraeiWidgetSyncWorker.schedulePeriodicSync(context)
+            DaraeiWidgetSyncWorker.enqueueImmediateSync(context)
+            webViewRef?.let { wv ->
+                if (DaraeiConfig.isTrustedOriginUrl(currentPageUrl)) {
+                    wv.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                }
+            }
+        }
     }
 
     // Safety fallback so slow or offline connections never trap the user on the splash screen
@@ -145,7 +171,7 @@ fun DaraeiWebViewScreen(
                 "window.__releaseSplash && window.__releaseSplash();",
                 null,
             )
-            delay(380L)
+            delay(340L)
             showLocalSplash = false
         }
     }
@@ -171,7 +197,7 @@ fun DaraeiWebViewScreen(
 
     LaunchedEffect(targetUrl) {
         val currentWebView = webViewRef ?: return@LaunchedEffect
-        if (targetUrl.isNotBlank() && currentWebView.url != targetUrl) {
+        if (mainWebViewLoadStarted && targetUrl.isNotBlank() && currentWebView.url != targetUrl) {
             hasMainFrameError = false
             currentWebView.loadUrl(targetUrl)
         }
@@ -319,7 +345,9 @@ fun DaraeiWebViewScreen(
                             if (DaraeiConfig.isTrustedOriginUrl(url)) {
                                 view?.evaluateJavascript(SKIP_REMOTE_SPLASH_JS, null)
                                 view?.evaluateJavascript(THEME_OBSERVER_JS, null)
-                                view?.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                                if (!showLocalSplash) {
+                                    view?.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                                }
                                 val token = pendingAuthToken
                                 if (!token.isNullOrBlank() && view != null) {
                                     deliverAuthTokenToPwa(view, token)
@@ -413,7 +441,6 @@ fun DaraeiWebViewScreen(
                     }
 
                     webViewRef = this
-                    loadUrl(targetUrl)
                 }
             },
         )
@@ -522,6 +549,7 @@ fun DaraeiWebViewScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
                         setBackgroundColor(splashBgArgb)
+                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
                         overScrollMode = View.OVER_SCROLL_NEVER
                         settings.apply {
                             javaScriptEnabled = true
@@ -533,6 +561,11 @@ fun DaraeiWebViewScreen(
                         }
                         addJavascriptInterface(
                             object {
+                                @JavascriptInterface
+                                fun onSplashFirstFrame() {
+                                    mainHandler.post { splashFirstFrameDrawn = true }
+                                }
+
                                 @JavascriptInterface
                                 fun onSplashReachedEnd() {
                                     mainHandler.post { splashReachedEnd = true }

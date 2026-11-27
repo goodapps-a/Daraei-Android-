@@ -1,6 +1,6 @@
 {
   "name": "Daraei Man",
-  "description": "Hybrid Android app shell for the Daraei (دارایی من) personal wealth & portfolio PWA with planned native Jetpack Glance widgets.",
+  "description": "Hybrid Android app shell for the Daraei Man personal wealth & portfolio PWA with native Jetpack Glance home screen widgets.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

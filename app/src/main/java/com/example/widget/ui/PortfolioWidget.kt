@@ -1,8 +1,6 @@
 package com.example.widget.ui
 
 import android.content.Context
-import android.view.View
-import android.widget.RemoteViews
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.Preferences
@@ -12,20 +10,20 @@ import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.action.Action
 import androidx.glance.action.clickable
-import androidx.glance.appwidget.AndroidRemoteViews
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.lazy.LazyColumn
-import androidx.glance.appwidget.lazy.items
+import androidx.glance.appwidget.lazy.itemsIndexed
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.currentState
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
+import androidx.glance.layout.ContentScale
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxSize
@@ -37,17 +35,16 @@ import androidx.glance.layout.width
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import com.example.R
 import com.example.config.DaraeiConfig
-import com.example.widget.cache.WidgetIconCache
 import com.example.widget.calc.PortfolioCalculator
 import com.example.widget.model.CurrencyUnit
-import com.example.widget.model.PortfolioHoldingComputed
 import com.example.widget.model.WidgetThemeStyle
 import com.example.widget.repository.DaraeiWidgetRepository
 import com.example.widget.repository.PortfolioWidgetUiState
 
 /**
- * Widget 2: Portfolio Widget ("سبد دارایی من") with real crypto/fiat circular icons, exact
- * Vazirmatn weight hierarchy, unified non-collapsing rows, and Light/Dark/Liquid Glass/System themes.
+ * Widget 2: Portfolio Widget ("سبد Daraei Man") rendered via crash-free high-DPI Canvas with
+ * authentic Vazirmatn 400–900 font weights, real GitHub repository icons, and Light/Dark/Liquid
+ * Glass/System themes.
  */
 class PortfolioWidget : GlanceAppWidget() {
 
@@ -56,6 +53,7 @@ class PortfolioWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
         val repository = DaraeiWidgetRepository(context)
+        repository.ensurePricesHydrated()
         val uiState = repository.readPortfolioUiState(appWidgetId)
         repository.prefetchIconsForIds(uiState.summary.holdings.map { it.id })
 
@@ -95,9 +93,9 @@ class PortfolioWidget : GlanceAppWidget() {
             modifier = GlanceModifier
                 .fillMaxSize()
                 .applyCardBackground(palette)
-                .padding(14.dp),
+                .padding(horizontal = 12.dp, vertical = 12.dp),
         ) {
-            if (!state.isLoggedIn) {
+            if (!state.isLoggedIn || state.summary.holdings.isEmpty()) {
                 PortfolioHeaderCompact(
                     context = context,
                     palette = palette,
@@ -106,66 +104,40 @@ class PortfolioWidget : GlanceAppWidget() {
                     openAction = openPortfolioAction,
                 )
                 Spacer(modifier = GlanceModifier.height(10.dp))
-                Box(
-                    modifier = GlanceModifier
-                        .fillMaxSize()
-                        .applyRowBackground(palette)
-                        .clickable(openPortfolioAction)
-                        .padding(14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    VazirmatnWidgetText(
-                        context = context,
-                        text = context.getString(R.string.widget_please_login),
-                        colorArgb = palette.textSecondaryArgb,
-                        sizeSp = 12f,
-                        weight = VazirmatnWeight.MEDIUM,
-                        multiline = true,
-                    )
-                }
-                return@Column
-            }
-
-            if (state.summary.holdings.isEmpty()) {
-                PortfolioHeaderCompact(
-                    context = context,
-                    palette = palette,
-                    updatedTime = updatedTime,
-                    isOffline = state.isOffline,
-                    openAction = openPortfolioAction,
+                val msg = context.getString(
+                    if (!state.isLoggedIn) R.string.widget_please_login else R.string.widget_empty_portfolio,
                 )
-                Spacer(modifier = GlanceModifier.height(10.dp))
+                val msgBmp = WidgetBitmapRenderer.renderCenteredMessage(
+                    context = context,
+                    message = msg,
+                    palette = palette,
+                )
                 Box(
                     modifier = GlanceModifier
                         .fillMaxSize()
                         .applyRowBackground(palette)
                         .clickable(openPortfolioAction)
-                        .padding(14.dp),
+                        .padding(12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    VazirmatnWidgetText(
-                        context = context,
-                        text = context.getString(R.string.widget_empty_portfolio),
-                        colorArgb = palette.textSecondaryArgb,
-                        sizeSp = 12f,
-                        weight = VazirmatnWeight.MEDIUM,
-                        multiline = true,
+                    Image(
+                        provider = ImageProvider(msgBmp),
+                        contentDescription = msg,
+                        contentScale = ContentScale.Fit,
+                        modifier = GlanceModifier.fillMaxWidth().height(64.dp),
                     )
                 }
                 return@Column
             }
 
             val isProfit = state.summary.totalProfitLossAmount >= 0.0
-            val pnlColorArgb = if (isProfit) palette.positiveGreenArgb else palette.negativeRedArgb
-            val arrow = if (isProfit) "↑" else "↓"
-
-            val totalValueText = PortfolioCalculator.formatMoney(
+            val totalValueNumber = PortfolioCalculator.formatMoney(
                 amountInToman = state.summary.totalCurrentValue,
                 unit = state.currencyUnit,
                 privacyMode = state.privacyMode,
-                tomanLabel = unitShort,
-                rialLabel = unitShort,
-            )
+                tomanLabel = "",
+                rialLabel = "",
+            ).trim()
             val totalPnlPercentText = PortfolioCalculator.formatPercent(
                 percent = state.summary.totalProfitLossPercent,
                 privacyMode = state.privacyMode,
@@ -179,110 +151,55 @@ class PortfolioWidget : GlanceAppWidget() {
                 rialLabel = "",
             ).trim()
 
+            val heroBmp = WidgetBitmapRenderer.renderPortfolioHeroHeader(
+                context = context,
+                headerLabel = context.getString(R.string.widget_portfolio_header),
+                totalValueNumber = totalValueNumber,
+                unitShort = unitShort,
+                pnlPercentText = totalPnlPercentText,
+                pnlAmountText = totalPnlAmountText,
+                updatedTime = updatedTime,
+                isProfit = isProfit,
+                privacyMode = state.privacyMode,
+                offlineLabel = if (state.isOffline) context.getString(R.string.widget_offline_badge) else null,
+                palette = palette,
+            )
+
             Row(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .clickable(openPortfolioAction),
+                    .height(54.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(
-                    modifier = GlanceModifier.defaultWeight(),
-                    horizontalAlignment = Alignment.Start,
+                Image(
+                    provider = ImageProvider(heroBmp),
+                    contentDescription = context.getString(R.string.widget_portfolio_label),
+                    contentScale = ContentScale.Fit,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .height(54.dp)
+                        .clickable(openPortfolioAction),
+                )
+
+                Spacer(modifier = GlanceModifier.width(6.dp))
+
+                Box(
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .background(palette.rowBgColor)
+                        .cornerRadius(14.dp)
+                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        VazirmatnWidgetText(
-                            context = context,
-                            text = context.getString(R.string.widget_portfolio_header),
-                            colorArgb = palette.textSecondaryArgb,
-                            sizeSp = 11.5f,
-                            weight = VazirmatnWeight.MEDIUM,
-                        )
-                        if (state.isOffline) {
-                            Spacer(modifier = GlanceModifier.width(6.dp))
-                            Box(
-                                modifier = GlanceModifier
-                                    .background(palette.offlineBadgeBg)
-                                    .cornerRadius(6.dp)
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            ) {
-                                VazirmatnWidgetText(
-                                    context = context,
-                                    text = context.getString(R.string.widget_offline_badge),
-                                    colorArgb = palette.offlineBadgeTextArgb,
-                                    sizeSp = 9f,
-                                    weight = VazirmatnWeight.MEDIUM,
-                                )
-                            }
-                        } else if (state.privacyMode) {
-                            Spacer(modifier = GlanceModifier.width(6.dp))
-                            VazirmatnWidgetText(
-                                context = context,
-                                text = context.getString(R.string.widget_privacy_hidden),
-                                colorArgb = palette.textSecondaryArgb,
-                                sizeSp = 9f,
-                                weight = VazirmatnWeight.REGULAR,
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = GlanceModifier.height(2.dp))
-
-                    VazirmatnWidgetText(
-                        context = context,
-                        text = totalValueText,
-                        colorArgb = palette.textPrimaryArgb,
-                        sizeSp = 19f,
-                        weight = VazirmatnWeight.EXTRABOLD,
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_widget_refresh),
+                        contentDescription = context.getString(R.string.cd_refresh_button),
+                        modifier = GlanceModifier.size(15.dp),
                     )
-                }
-
-                Column(horizontalAlignment = Alignment.End) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        VazirmatnWidgetText(
-                            context = context,
-                            text = if (state.privacyMode) totalPnlPercentText else "$arrow $totalPnlPercentText",
-                            colorArgb = if (state.privacyMode) palette.textPrimaryArgb else pnlColorArgb,
-                            sizeSp = 15f,
-                            weight = VazirmatnWeight.BOLD,
-                        )
-                        Spacer(modifier = GlanceModifier.width(6.dp))
-                        Box(
-                            modifier = GlanceModifier
-                                .size(24.dp)
-                                .background(palette.rowBgColor)
-                                .cornerRadius(12.dp)
-                                .clickable(actionRunCallback<RefreshWidgetsAction>()),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Image(
-                                provider = ImageProvider(R.drawable.ic_widget_refresh),
-                                contentDescription = context.getString(R.string.cd_refresh_button),
-                                modifier = GlanceModifier.size(14.dp),
-                            )
-                        }
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        VazirmatnWidgetText(
-                            context = context,
-                            text = totalPnlAmountText,
-                            colorArgb = palette.textSecondaryArgb,
-                            sizeSp = 10.5f,
-                            weight = VazirmatnWeight.REGULAR,
-                        )
-                        Spacer(modifier = GlanceModifier.width(6.dp))
-                        VazirmatnWidgetText(
-                            context = context,
-                            text = updatedTime,
-                            colorArgb = palette.textSecondaryArgb,
-                            sizeSp = 10f,
-                            weight = VazirmatnWeight.REGULAR,
-                        )
-                    }
                 }
             }
 
-            Spacer(modifier = GlanceModifier.height(10.dp))
+            Spacer(modifier = GlanceModifier.height(8.dp))
 
             Box(
                 modifier = GlanceModifier
@@ -294,16 +211,30 @@ class PortfolioWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.height(2.dp))
 
             LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                items(state.summary.holdings, itemId = { it.id.hashCode().toLong() }) { holding ->
-                    PortfolioHoldingRow(
+                itemsIndexed(state.summary.holdings, itemId = { _, h -> h.id.hashCode().toLong() }) { idx, holding ->
+                    val rowBmp = WidgetBitmapRenderer.renderPortfolioHoldingRow(
                         context = context,
                         holding = holding,
-                        palette = palette,
                         currencyUnit = state.currencyUnit,
                         unitShort = unitShort,
                         privacyMode = state.privacyMode,
-                        onClick = openPortfolioAction,
+                        palette = palette,
+                        drawBottomDivider = idx < state.summary.holdings.lastIndex,
                     )
+                    Box(
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clickable(openPortfolioAction),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            provider = ImageProvider(rowBmp),
+                            contentDescription = holding.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = GlanceModifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
         }
@@ -317,143 +248,44 @@ class PortfolioWidget : GlanceAppWidget() {
         isOffline: Boolean,
         openAction: Action,
     ) {
+        val headerBmp = WidgetBitmapRenderer.renderListHeader(
+            context = context,
+            title = context.getString(R.string.widget_portfolio_label),
+            subtitle = "${context.getString(R.string.widget_last_update_prefix)} $updatedTime",
+            offlineLabel = if (isOffline) context.getString(R.string.widget_offline_badge) else null,
+            palette = palette,
+        )
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .clickable(openAction),
+                .height(38.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = GlanceModifier
-                    .size(28.dp)
+                    .size(30.dp)
                     .background(palette.rowBgColor)
-                    .cornerRadius(14.dp)
+                    .cornerRadius(15.dp)
                     .clickable(actionRunCallback<RefreshWidgetsAction>()),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     provider = ImageProvider(R.drawable.ic_widget_refresh),
                     contentDescription = context.getString(R.string.cd_refresh_button),
-                    modifier = GlanceModifier.size(15.dp),
+                    modifier = GlanceModifier.size(16.dp),
                 )
             }
 
-            Spacer(modifier = GlanceModifier.width(8.dp))
+            Spacer(modifier = GlanceModifier.width(6.dp))
 
-            if (isOffline) {
-                Box(
-                    modifier = GlanceModifier
-                        .background(palette.offlineBadgeBg)
-                        .cornerRadius(8.dp)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    VazirmatnWidgetText(
-                        context = context,
-                        text = context.getString(R.string.widget_offline_badge),
-                        colorArgb = palette.offlineBadgeTextArgb,
-                        sizeSp = 10f,
-                        weight = VazirmatnWeight.MEDIUM,
-                    )
-                }
-            }
-
-            Column(
-                modifier = GlanceModifier.defaultWeight(),
-                horizontalAlignment = Alignment.End,
-            ) {
-                VazirmatnWidgetText(
-                    context = context,
-                    text = context.getString(R.string.widget_portfolio_label),
-                    colorArgb = palette.textPrimaryArgb,
-                    sizeSp = 14f,
-                    weight = VazirmatnWeight.SEMIBOLD,
-                )
-                VazirmatnWidgetText(
-                    context = context,
-                    text = "${context.getString(R.string.widget_last_update_prefix)} $updatedTime",
-                    colorArgb = palette.textSecondaryArgb,
-                    sizeSp = 10f,
-                    weight = VazirmatnWeight.REGULAR,
-                )
-            }
-        }
-    }
-
-    @Composable
-    private fun PortfolioHoldingRow(
-        context: Context,
-        holding: PortfolioHoldingComputed,
-        palette: WidgetPalette,
-        currencyUnit: CurrencyUnit,
-        unitShort: String,
-        privacyMode: Boolean,
-        onClick: Action,
-    ) {
-        val pnlColorArgb = if (holding.profitLossAmount >= 0.0) {
-            palette.positiveGreenArgb
-        } else {
-            palette.negativeRedArgb
-        }
-        val currentValueNumber = PortfolioCalculator.formatMoney(
-            amountInToman = holding.currentValue,
-            unit = currencyUnit,
-            privacyMode = privacyMode,
-            tomanLabel = "",
-            rialLabel = "",
-        ).trim()
-        val pnlPercentText = PortfolioCalculator.formatPercent(
-            percent = holding.profitLossPercent,
-            privacyMode = privacyMode,
-        )
-        val cachedBitmap = WidgetIconCache.getCachedBitmap(context, holding.id, holding.symbol)
-        val fallbackRes = AssetIconResolver.resolveDrawableRes(
-            symbol = holding.symbol,
-            name = holding.name,
-            id = holding.id,
-        )
-        val showSymbol = holding.symbol.isNotBlank() &&
-            !holding.symbol.equals(holding.name, ignoreCase = true)
-
-        val rowRv = RemoteViews(context.packageName, R.layout.widget_row_asset).apply {
-            if (cachedBitmap != null) {
-                setImageViewBitmap(R.id.row_asset_icon, cachedBitmap)
-            } else {
-                setImageViewResource(R.id.row_asset_icon, fallbackRes)
-            }
-            setTextViewText(R.id.row_asset_name, holding.name.ifBlank { holding.symbol })
-            setTextColor(R.id.row_asset_name, palette.textPrimaryArgb)
-
-            if (showSymbol) {
-                setViewVisibility(R.id.row_asset_symbol, View.VISIBLE)
-                setTextViewText(R.id.row_asset_symbol, holding.symbol)
-                setTextColor(R.id.row_asset_symbol, palette.textSecondaryArgb)
-            } else {
-                setViewVisibility(R.id.row_asset_symbol, View.GONE)
-            }
-
-            setTextViewText(R.id.row_asset_price, currentValueNumber)
-            setTextColor(R.id.row_asset_price, palette.textPrimaryArgb)
-
-            setTextViewText(R.id.row_asset_unit, if (privacyMode) "" else unitShort)
-            setTextColor(R.id.row_asset_unit, palette.textSecondaryArgb)
-
-            setTextViewText(R.id.row_asset_change, pnlPercentText)
-            setTextColor(
-                R.id.row_asset_change,
-                if (privacyMode) palette.textSecondaryArgb else pnlColorArgb,
-            )
-
-            setInt(R.id.row_divider, "setBackgroundColor", palette.dividerArgb)
-        }
-
-        Box(
-            modifier = GlanceModifier
-                .fillMaxWidth()
-                .clickable(onClick),
-        ) {
-            AndroidRemoteViews(
-                remoteViews = rowRv,
-                modifier = GlanceModifier.fillMaxWidth(),
+            Image(
+                provider = ImageProvider(headerBmp),
+                contentDescription = context.getString(R.string.widget_portfolio_label),
+                contentScale = ContentScale.Fit,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .height(38.dp)
+                    .clickable(openAction),
             )
         }
     }
