@@ -56,16 +56,20 @@ object WebViewNavigationPolicy {
         }
 
         val host = parsed.host?.lowercase() ?: return NavigationAction.Block
+        val isTrustedHost = scheme == "https" &&
+            parsed.userInfo.isNullOrEmpty() &&
+            parsed.port == -1 &&
+            isAllowedHost(host, allowedHosts)
 
         // Intercept Daraei's Google OAuth start endpoint BEFORE the WebView loads it so the
         // `oauth_state` cookie stays inside Chrome Custom Tabs and `?app=android` informs the
         // Worker to complete the one-time-code Android App Link callback flow.
-        if (scheme == "https" && isAllowedHost(host, allowedHosts) && isGoogleAuthStartPath(parsed.path)) {
+        if (isTrustedHost && isGoogleAuthStartPath(parsed.rawPath, parsed.path)) {
             return NavigationAction.OpenOAuthInCustomTab(appendAndroidAppParam(trimmed))
         }
 
         // Keep trusted Daraei HTTPS pages inside the WebView
-        if (scheme == "https" && isAllowedHost(host, allowedHosts)) {
+        if (isTrustedHost) {
             return NavigationAction.LoadInWebView
         }
 
@@ -78,9 +82,13 @@ object WebViewNavigationPolicy {
         return NavigationAction.OpenExternalInCustomTab(trimmed)
     }
 
-    private fun isGoogleAuthStartPath(path: String?): Boolean {
-        if (path.isNullOrBlank()) return false
-        return path.lowercase().startsWith(DaraeiConfig.GOOGLE_AUTH_START_PATH)
+    private fun isGoogleAuthStartPath(rawPath: String?, normalizedPath: String?): Boolean {
+        if (rawPath.isNullOrBlank() || normalizedPath.isNullOrBlank()) return false
+        if (rawPath.contains("..")) return false
+        val lowerRaw = rawPath.lowercase()
+        val lowerNorm = normalizedPath.lowercase()
+        return (lowerRaw == DaraeiConfig.GOOGLE_AUTH_START_PATH || lowerRaw == "${DaraeiConfig.GOOGLE_AUTH_START_PATH}/") &&
+            (lowerNorm == DaraeiConfig.GOOGLE_AUTH_START_PATH || lowerNorm == "${DaraeiConfig.GOOGLE_AUTH_START_PATH}/")
     }
 
     private fun appendAndroidAppParam(url: String): String {
@@ -95,17 +103,15 @@ object WebViewNavigationPolicy {
         val base = withoutFragment.substring(0, queryIndex)
         val rawQuery = withoutFragment.substring(queryIndex + 1)
         val params = rawQuery.split('&').filter { it.isNotBlank() }
-        val hasAppAndroid = params.any { it.equals("app=android", ignoreCase = true) }
-        if (hasAppAndroid) return url
-
-        val filtered = params.filterNot { it.lowercase().startsWith("app=") } + "app=android"
+        val filtered = params.filterNot { pair ->
+            val key = pair.substringBefore('=').lowercase()
+            key == "app"
+        } + "app=android"
         return "$base?${filtered.joinToString("&")}$fragment"
     }
 
     private fun isAllowedHost(host: String, allowedHosts: Set<String>): Boolean {
-        return allowedHosts.any { allowed ->
-            host == allowed || host.endsWith(".$allowed")
-        }
+        return host in allowedHosts
     }
 
     private fun isOAuthHost(host: String): Boolean {

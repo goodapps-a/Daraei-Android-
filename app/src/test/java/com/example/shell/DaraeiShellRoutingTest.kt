@@ -78,6 +78,22 @@ class DaraeiShellRoutingTest {
             ),
             withQueryAndFragment,
         )
+
+        val deduplicatedAppParam = WebViewNavigationPolicy.decide(
+            "https://darayi.clearworks.workers.dev/api/auth/google/start?app=web&next=%2F&app=android#sec",
+        )
+        assertEquals(
+            NavigationAction.OpenOAuthInCustomTab(
+                "https://darayi.clearworks.workers.dev/api/auth/google/start?next=%2F&app=android#sec",
+            ),
+            deduplicatedAppParam,
+        )
+    }
+
+    @Test
+    fun navigationPolicy_rejectsSpoofedSubdomainFromWebView() {
+        val action = WebViewNavigationPolicy.decide("https://evil.darayi.clearworks.workers.dev/api/auth/google/start")
+        assertTrue(action is NavigationAction.OpenExternalInCustomTab)
     }
 
     @Test
@@ -100,10 +116,31 @@ class DaraeiShellRoutingTest {
     }
 
     @Test
-    fun parseAuthCallback_extractsOneTimeCodeAndTrustedPath() {
+    fun parseAuthCallback_disablesCustomSchemeForProductionAuth() {
+        val validCode = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2"
+        assertEquals(
+            null,
+            DaraeiConfig.parseAuthCallback("daraei://auth-callback?code=$validCode"),
+        )
+        assertEquals(
+            null,
+            DaraeiConfig.parseAuthCallback("daraei://auth-callback?code=$validCode&path=%2Fportfolio"),
+        )
+        assertEquals(
+            null,
+            DaraeiConfig.parseAuthCallback("daraei://auth-callback?auth_error=denied"),
+        )
+        assertEquals(
+            DaraeiConfig.BASE_URL,
+            DaraeiConfig.resolveSafeAppUrl("daraei://auth-callback?path=%2Fportfolio"),
+        )
+    }
+
+    @Test
+    fun parseAuthCallback_extractsOneTimeCodeAndTrustedPathFromVerifiedHttpsAppLink() {
         val validCode = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2"
         val payload = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback?code=$validCode&path=%2Fportfolio",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$validCode&path=%2Fportfolio",
         )
         assertEquals(validCode, payload?.exchangeCode)
         assertEquals(null, payload?.token)
@@ -141,34 +178,85 @@ class DaraeiShellRoutingTest {
     }
 
     @Test
-    fun parseAuthCallback_rejectsRawSessionTokensAndWeakCodesInUrls() {
-        // Raw session tokens must NEVER be accepted via URL query or fragment
-        val rawTokenScheme = DaraeiConfig.parseAuthCallback(
-            "daraei://auth-callback#login_token=daraei_sess_token_0123456789abcdef",
-        )
-        assertEquals(null, rawTokenScheme?.token)
-        assertEquals(null, rawTokenScheme?.exchangeCode)
-        assertEquals("invalid", rawTokenScheme?.authError)
-
-        val rawTokenHttps = DaraeiConfig.parseAuthCallback(
+    fun parseAuthCallback_rejectsRawSessionTokensInQueryOrFragmentEvenWithValidCode() {
+        val validCode = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2"
+        val rawTokenUrls = listOf(
             "https://darayi.clearworks.workers.dev/auth/app-callback?token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?login_token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?sessionToken=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?access_token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$validCode&token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$validCode&sessionToken=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$validCode#token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback#login_token=daraei_sess_token_0123456789abcdef",
+            "https://darayi.clearworks.workers.dev/auth/app-callback#code=$validCode",
         )
-        assertEquals(null, rawTokenHttps?.token)
-        assertEquals(null, rawTokenHttps?.exchangeCode)
-        assertEquals("invalid", rawTokenHttps?.authError)
 
-        // Short / malformed one-time codes must be rejected
-        val shortCode = DaraeiConfig.parseAuthCallback(
-            "https://darayi.clearworks.workers.dev/auth/app-callback?code=too_short",
+        for (url in rawTokenUrls) {
+            val res = DaraeiConfig.parseAuthCallback(url)
+            assertEquals("Expected null token for $url", null, res?.token)
+            assertEquals("Expected null exchangeCode for $url", null, res?.exchangeCode)
+            assertEquals("Expected invalid authError for $url", "invalid", res?.authError)
+        }
+    }
+
+    @Test
+    fun parseAuthCallback_rejectsIncorrectHostSchemePortOrPath() {
+        val validCode = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2"
+        val nonCallbackUrls = listOf(
+            "http://darayi.clearworks.workers.dev/auth/app-callback?code=$validCode",
+            "https://evil.example.com/auth/app-callback?code=$validCode",
+            "https://evil.darayi.clearworks.workers.dev/auth/app-callback?code=$validCode",
+            "https://darayi.clearworks.workers.dev:8443/auth/app-callback?code=$validCode",
+            "https://attacker@darayi.clearworks.workers.dev/auth/app-callback?code=$validCode",
+            "https://darayi.clearworks.workers.dev/auth/app-callback/extra?code=$validCode",
+            "https://darayi.clearworks.workers.dev/auth/app-callback/?code=$validCode",
+            "https://darayi.clearworks.workers.dev/auth/other?code=$validCode",
         )
-        assertEquals(null, shortCode?.exchangeCode)
-        assertEquals("invalid", shortCode?.authError)
 
-        // Untrusted HTTPS host must return null
+        for (url in nonCallbackUrls) {
+            assertEquals("Expected null for non-matching callback $url", null, DaraeiConfig.parseAuthCallback(url))
+        }
+    }
+
+    @Test
+    fun parseAuthCallback_rejectsMalformedDuplicateUnexpectedAndConflictingParams() {
+        val code1 = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2"
+        val code2 = "z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4j3i2h1g0f9e8"
+        // Malformed percent-encoding in URI is rejected outright (null)
         assertEquals(
             null,
-            DaraeiConfig.parseAuthCallback("https://evil.example.com/auth/app-callback?code=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"),
+            DaraeiConfig.parseAuthCallback("https://darayi.clearworks.workers.dev/auth/app-callback?code=%ZZinvalid"),
         )
+
+        val invalidUrls = listOf(
+            // Short / weak code
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=too_short",
+            // Empty query
+            "https://darayi.clearworks.workers.dev/auth/app-callback",
+            // Malformed query syntax
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&bareflag",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?=missingkey",
+            // Duplicate parameters (exact and case-insensitive)
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&code=$code2",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&CODE=$code2",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied&auth_error=state",
+            // Unexpected parameter key
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&unexpected=1",
+            // Conflicting auth_error + code, auth_error + error, url + path
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&auth_error=denied",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&error=denied",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied&error=state",
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code1&url=https%3A%2F%2Fdarayi.clearworks.workers.dev%2F&path=%2Fportfolio",
+        )
+
+        for (url in invalidUrls) {
+            val res = DaraeiConfig.parseAuthCallback(url)
+            assertEquals("Expected null exchangeCode for $url", null, res?.exchangeCode)
+            assertEquals("Expected invalid authError for $url", "invalid", res?.authError)
+        }
     }
 
     @Test

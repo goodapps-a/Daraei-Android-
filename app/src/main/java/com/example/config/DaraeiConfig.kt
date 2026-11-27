@@ -113,6 +113,33 @@ object DaraeiConfig {
 
     private val SAFE_TOKEN_REGEX = Regex("^[A-Za-z0-9._~+/=-]{16,2048}$")
     private val SAFE_CODE_REGEX = Regex("^[A-Za-z0-9._-]{32,256}$")
+    private val ALLOWED_CALLBACK_QUERY_KEYS = setOf(
+        "code",
+        "auth_error",
+        "error",
+        "url",
+        "path",
+    )
+    private val DISALLOWED_TOKEN_PARAM_KEYS = setOf(
+        "token",
+        "login_token",
+        "logintoken",
+        "sessiontoken",
+        "session_token",
+        "access_token",
+        "accesstoken",
+        "id_token",
+        "idtoken",
+        "refresh_token",
+        "refreshtoken",
+        "auth_token",
+        "authtoken",
+        "bearer",
+        "jwt",
+        "session",
+        "sid",
+        "cookie",
+    )
     private val ALLOWED_AUTH_ERRORS = setOf(
         "denied",
         "cancelled",
@@ -132,6 +159,8 @@ object DaraeiConfig {
         if (url.isNullOrBlank()) return false
         val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
         if (parsed.scheme?.lowercase() != "https") return false
+        if (!parsed.userInfo.isNullOrEmpty()) return false
+        if (parsed.port != -1) return false
         val host = parsed.host?.lowercase() ?: return false
         return host in allowedHosts
     }
@@ -147,74 +176,115 @@ object DaraeiConfig {
     }
 
     /**
-     * Parses a Google OAuth return deep link in the secure one-time-code format:
-     * - Verified HTTPS App Link (primary):
-     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?code=<256-bit-code>`
-     *   - `https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied`
-     * - Custom scheme fallback (never accepts raw session tokens):
-     *   - `daraei://auth-callback?code=<256-bit-code>`
-     *   - `daraei://auth-callback?auth_error=state`
+     * Parses a Google OAuth return callback strictly from the Verified HTTPS App Link:
+     * - `https://darayi.clearworks.workers.dev/auth/app-callback?code=<one-time-code>`
+     * - `https://darayi.clearworks.workers.dev/auth/app-callback?auth_error=denied`
      *
-     * Raw `token` or `login_token` parameters in URLs are deliberately rejected so session tokens
-     * are never accepted through URLs, browser history, or hijackable custom schemes.
+     * Security invariants:
+     * 1) Custom URI schemes (including `daraei://auth-callback`) are disabled for production
+     *    authentication because custom schemes are not exclusively owned by one Android app.
+     * 2) Enforces exact scheme (`https`), trusted host (`darayi.clearworks.workers.dev`),
+     *    standard port, empty userInfo, and exact path (`/auth/app-callback`).
+     * 3) Rejects any callback containing raw authentication tokens (`token`, `login_token`,
+     *    `sessionToken`, `access_token`, etc.) in either query or fragment — even if `code` is
+     *    also present.
+     * 4) Rejects malformed, duplicated, unexpected, or conflicting parameters and any non-empty
+     *    fragment payload.
      */
     fun parseAuthCallback(rawUri: String?): AuthCallbackPayload? {
         if (rawUri.isNullOrBlank()) return null
         val parsed = runCatching { URI(rawUri.trim()) }.getOrNull() ?: return null
         val scheme = parsed.scheme?.lowercase() ?: return null
         val host = parsed.host?.lowercase() ?: return null
-        val path = parsed.path?.lowercase().orEmpty()
 
-        val isCustomSchemeCallback = scheme == DEEP_LINK_SCHEME && host == "auth-callback"
-        val isHttpsAppCallbackPath = scheme == "https" && host in allowedHosts &&
-            (path == GOOGLE_AUTH_APP_CALLBACK_PATH || path == "$GOOGLE_AUTH_APP_CALLBACK_PATH/")
+        // Only Verified HTTPS App Links on the exact trusted host, standard port, and exact path
+        // are recognized as authentication callbacks.
+        if (scheme != "https") return null
+        if (!parsed.userInfo.isNullOrEmpty()) return null
+        if (parsed.port != -1) return null
+        if (host !in allowedHosts) return null
 
-        if (!isCustomSchemeCallback && !isHttpsAppCallbackPath) {
+        val rawPath = parsed.rawPath.orEmpty()
+        val normalizedPath = parsed.path.orEmpty()
+        if (rawPath != GOOGLE_AUTH_APP_CALLBACK_PATH || normalizedPath != GOOGLE_AUTH_APP_CALLBACK_PATH) {
             return null
         }
 
-        val hasDisallowedUrlToken =
-            extractParam(parsed.rawFragment, "login_token") != null ||
-                extractParam(parsed.rawQuery, "login_token") != null ||
-                extractParam(parsed.rawQuery, "token") != null ||
-                extractParam(parsed.rawFragment, "token") != null
-
-        val rawCode = (
-            extractParam(parsed.rawQuery, "code")
-                ?: extractParam(parsed.rawFragment, "code")
-            )?.trim()
-        val validCode = rawCode?.takeIf { isValidExchangeCode(it) }
-
-        val rawError = (
-            extractParam(parsed.rawQuery, "auth_error")
-                ?: extractParam(parsed.rawFragment, "auth_error")
-                ?: extractParam(parsed.rawQuery, "error")
-            )?.trim()?.lowercase()
-        val normalizedError = when {
-            rawError == "cancelled" || rawError == "canceled" || rawError == "access_denied" -> "denied"
-            rawError != null && rawError in ALLOWED_AUTH_ERRORS -> rawError
-            rawError != null && rawError.isNotEmpty() -> "error"
-            hasDisallowedUrlToken && validCode == null -> "invalid"
-            rawCode != null && validCode == null -> "invalid"
-            validCode == null -> "invalid"
-            else -> null
+        // Reject any non-empty fragment (prevents fragment token/code injection or conflicting params)
+        if (!parsed.rawFragment.isNullOrEmpty()) {
+            return rejectedAuthCallback()
         }
 
-        val rawUrl = extractParam(parsed.rawQuery, "url")
-        val rawPath = extractParam(parsed.rawQuery, "path")
+        val queryParams = parseStrictParams(parsed.rawQuery) ?: return rejectedAuthCallback()
+        if (queryParams.isEmpty()) {
+            return rejectedAuthCallback()
+        }
 
+        // Reject if ANY raw token parameter or unexpected parameter key is present
+        for (key in queryParams.keys) {
+            if (key in DISALLOWED_TOKEN_PARAM_KEYS) {
+                return rejectedAuthCallback()
+            }
+            if (key !in ALLOWED_CALLBACK_QUERY_KEYS) {
+                return rejectedAuthCallback()
+            }
+        }
+
+        val hasCode = queryParams.containsKey("code")
+        val hasAuthError = queryParams.containsKey("auth_error")
+        val hasError = queryParams.containsKey("error")
+        val hasUrl = queryParams.containsKey("url")
+        val hasPath = queryParams.containsKey("path")
+
+        // Reject conflicting auth or destination parameters
+        if (hasAuthError && hasError) return rejectedAuthCallback()
+        if (hasCode && (hasAuthError || hasError)) return rejectedAuthCallback()
+        if (hasUrl && hasPath) return rejectedAuthCallback()
+        if (!hasCode && !hasAuthError && !hasError) return rejectedAuthCallback()
+
+        val rawUrl = queryParams["url"]
+        val rawPathParam = queryParams["path"]
         val safeTarget = when {
             !rawUrl.isNullOrBlank() -> resolveSafeAppUrl(rawUrl)
-            !rawPath.isNullOrBlank() -> resolveSafeAppUrl(rawPath)
+            !rawPathParam.isNullOrBlank() -> resolveSafeAppUrl(rawPathParam)
             else -> BASE_URL
         }
+
+        if (hasAuthError || hasError) {
+            val rawError = (queryParams["auth_error"] ?: queryParams["error"])?.trim()?.lowercase().orEmpty()
+            if (rawError.isEmpty()) return rejectedAuthCallback()
+            val normalizedError = when {
+                rawError == "cancelled" || rawError == "canceled" || rawError == "access_denied" -> "denied"
+                rawError in ALLOWED_AUTH_ERRORS -> rawError
+                else -> "error"
+            }
+            return AuthCallbackPayload(
+                token = null,
+                targetUrl = safeTarget,
+                authError = normalizedError,
+                exchangeCode = null,
+            )
+        }
+
+        val rawCode = queryParams["code"]?.trim().orEmpty()
+        if (!isValidExchangeCode(rawCode)) {
+            return rejectedAuthCallback()
+        }
+
         return AuthCallbackPayload(
             token = null,
             targetUrl = safeTarget,
-            authError = normalizedError,
-            exchangeCode = if (normalizedError == null) validCode else null,
+            authError = null,
+            exchangeCode = rawCode,
         )
     }
+
+    private fun rejectedAuthCallback(): AuthCallbackPayload = AuthCallbackPayload(
+        token = null,
+        targetUrl = BASE_URL,
+        authError = "invalid",
+        exchangeCode = null,
+    )
 
     /**
      * Resolves a relative path (e.g. "/portfolio") or deep link URI into a safe, same-origin
@@ -237,6 +307,10 @@ object DaraeiConfig {
         val scheme = parsed.scheme?.lowercase()
 
         if (scheme == DEEP_LINK_SCHEME) {
+            val hostLower = parsed.host?.lowercase().orEmpty()
+            if (hostLower == "auth-callback" || hostLower == "auth" || hostLower == "callback") {
+                return BASE_URL
+            }
             val urlParam = extractParam(parsed.rawQuery, "url")
             if (!urlParam.isNullOrBlank() && isTrustedOriginUrl(urlParam)) {
                 return resolveSafeAppUrl(urlParam)
@@ -246,7 +320,7 @@ object DaraeiConfig {
                 return resolveSafeAppUrl(pathParam)
             }
             val hostAsRoute = parsed.host?.takeIf {
-                it.isNotBlank() && it != "open" && it != "auth-callback" && it != "auth" && it != "callback"
+                it.isNotBlank() && it != "open"
             }
             if (hostAsRoute != null) {
                 val safeSegment = hostAsRoute.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
@@ -258,6 +332,7 @@ object DaraeiConfig {
         }
 
         if (scheme == "https") {
+            if (!parsed.userInfo.isNullOrEmpty() || parsed.port != -1) return BASE_URL
             val host = parsed.host?.lowercase() ?: return BASE_URL
             val path = parsed.path?.lowercase().orEmpty()
             if (host in allowedHosts) {
@@ -271,6 +346,51 @@ object DaraeiConfig {
         return BASE_URL
     }
 
+    /**
+     * Strictly parses `key=value&...` query segments for authentication callbacks.
+     * Returns `null` on empty segments, missing `=`, invalid percent-encoding, or duplicate keys
+     * (case-insensitive).
+     */
+    private fun parseStrictParams(rawSegment: String?): Map<String, String>? {
+        if (rawSegment.isNullOrEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (pair in rawSegment.split("&")) {
+            if (pair.isEmpty()) return null
+            val idx = pair.indexOf('=')
+            if (idx <= 0) return null
+            val rawKey = pair.substring(0, idx)
+            val rawVal = pair.substring(idx + 1)
+            val decodedKey = decodeStrictPercentUtf8(rawKey) ?: return null
+            val decodedVal = decodeStrictPercentUtf8(rawVal) ?: return null
+            if (decodedKey.isBlank() || decodedKey.any { it.isWhitespace() || it.isISOControl() }) {
+                return null
+            }
+            val normalizedKey = decodedKey.lowercase()
+            if (result.containsKey(normalizedKey)) {
+                return null
+            }
+            result[normalizedKey] = decodedVal
+        }
+        return result
+    }
+
+    private fun decodeStrictPercentUtf8(raw: String): String? {
+        // Validate every '%' escape before delegating so truncated/malformed hex escapes always fail
+        var i = 0
+        while (i < raw.length) {
+            if (raw[i] == '%') {
+                if (i + 2 >= raw.length) return null
+                if (raw[i + 1].digitToIntOrNull(16) == null || raw[i + 2].digitToIntOrNull(16) == null) {
+                    return null
+                }
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrNull()
+    }
+
     private fun extractParam(rawSegment: String?, key: String): String? {
         if (rawSegment.isNullOrBlank()) return null
         return rawSegment.split("&")
@@ -280,6 +400,6 @@ object DaraeiConfig {
             }
             .firstOrNull { it.first == key }
             ?.second
-            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?.let { decodeStrictPercentUtf8(it) }
     }
 }

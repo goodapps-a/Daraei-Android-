@@ -8,11 +8,15 @@ import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.model.CurrencyUnit
 import com.example.widget.repository.DaraeiWidgetRepository
 import com.example.widget.worker.DaraeiWidgetSyncWorker
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Origin-bound WebMessage bridge for the Daraei Man Android shell.
@@ -23,18 +27,39 @@ import org.json.JSONObject
  *    [DaraeiConfig.trustedOrigin].
  * 3) Enforces a strict payload size limit and explicit JSON command allowlist.
  * 4) Validates authentication tokens before writing to encrypted storage and never logs them.
+ * 5) Serializes state mutations with a monotonic [authEpoch] and [stateMutex] so an in-flight
+ *    sync or delayed stale message can never restore a session after explicit logout.
  */
 class DaraeiJsBridge(
     context: Context,
     private val onThemeUpdate: (bgColorHex: String, isDark: Boolean) -> Unit,
     private val onAuthCleared: () -> Unit = {},
     private val tokenStore: SecureTokenStore = SecureTokenStore(context.applicationContext),
-    private val repository: DaraeiWidgetRepository = DaraeiWidgetRepository(context.applicationContext),
+    private val repository: DaraeiWidgetRepository = DaraeiWidgetRepository(context.applicationContext, tokenStore),
+    private val sessionCleaner: WebSessionCleaner = AndroidWebSessionCleaner(),
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val selectionStore = WidgetSelectionStore(appContext)
+    private val stateMutex = Mutex()
+    private val authEpoch = AtomicLong(0L)
+
+    @Volatile
+    private var lastLoggedOutToken: String? = null
+
+    /**
+     * Called when a genuine fresh native OAuth login token is accepted so the new token is
+     * never treated as a stale post-logout replay and any late async cookie-cleanup callback
+     * from an earlier logout cannot wipe the new session.
+     */
+    fun onNativeLoginAccepted(token: String) {
+        if (DaraeiConfig.isValidAuthToken(token)) {
+            lastLoggedOutToken = null
+            authEpoch.incrementAndGet()
+        }
+    }
 
     /**
      * Entry point called by `WebViewCompat.addWebMessageListener`.
@@ -83,38 +108,77 @@ class DaraeiJsBridge(
         pwaStateJson: String?,
         explicitLogout: Boolean,
     ) {
-        val previousToken = tokenStore.getAuthToken()
-        val normalizedToken = authToken?.takeIf { DaraeiConfig.isValidAuthToken(it) }
-        val tokenChanged = normalizedToken != previousToken
-
-        if (explicitLogout && authToken == null) {
-            clearAuthToken()
-            scope.launch {
-                repository.ingestPwaLocalStorageState(null, pwaStateJson)
-            }
+        // Explicit logout ALWAYS wins, even if the message still carries a stale authToken or
+        // cached account holdings in pwaStateJson.
+        if (explicitLogout) {
+            clearAuthToken(staleTokenCandidate = authToken)
             return
         }
 
+        val previousToken = tokenStore.getAuthToken()
+        val candidateToken = authToken?.takeIf { DaraeiConfig.isValidAuthToken(it) }
+
+        // Block stale restoration of a token that was just explicitly logged out.
+        if (candidateToken != null && candidateToken == lastLoggedOutToken) {
+            return
+        }
+        val normalizedToken = candidateToken
+        val tokenChanged = normalizedToken != previousToken
+        val startEpoch = authEpoch.get()
+
         scope.launch {
-            repository.ingestPwaLocalStorageState(normalizedToken, pwaStateJson)
-            if (tokenChanged && normalizedToken != null) {
-                DaraeiWidgetSyncWorker.schedulePeriodicSync(appContext)
-                DaraeiWidgetSyncWorker.enqueueImmediateSync(appContext)
+            val shouldScheduleSync = stateMutex.withLock {
+                // Abort if an explicit logout happened while this sync coroutine was queued.
+                if (authEpoch.get() != startEpoch) return@withLock false
+                if (normalizedToken != null && normalizedToken == lastLoggedOutToken) return@withLock false
+
+                runCatching {
+                    repository.ingestPwaLocalStorageState(normalizedToken, pwaStateJson)
+                }
+                tokenChanged && normalizedToken != null && authEpoch.get() == startEpoch
+            }
+            if (shouldScheduleSync) {
+                runCatching {
+                    DaraeiWidgetSyncWorker.schedulePeriodicSync(appContext)
+                    DaraeiWidgetSyncWorker.enqueueImmediateSync(appContext)
+                }
             }
         }
     }
 
-    private fun clearAuthToken() {
+    private fun clearAuthToken(staleTokenCandidate: String? = null) {
+        val previousToken = tokenStore.getAuthToken() ?: staleTokenCandidate?.takeIf { DaraeiConfig.isValidAuthToken(it) }
+        if (previousToken != null) {
+            lastLoggedOutToken = previousToken
+        }
+
+        // Advance epoch first so any in-flight syncPwaState coroutine immediately sees it is stale.
+        val logoutEpoch = authEpoch.incrementAndGet()
+
+        // Immediately clear stored auth token and private widget portfolio cache synchronously.
         tokenStore.clearAuthToken()
         repository.clearPrivatePortfolioData()
-        runCatching {
-            val cm = android.webkit.CookieManager.getInstance()
-            cm.removeSessionCookies(null)
-            cm.flush()
-        }
+
+        // Notify shell/MainActivity on the main thread (clears pendingAuthToken, lastDeliveredToken,
+        // invalidates in-flight OAuth callbacks, and clears auth-only WebStorage keys).
         mainHandler.post { onAuthCleared() }
-        scope.launch {
-            repository.refreshAllWidgets()
+
+        // Asynchronously remove BOTH session and persistent WebView cookies and flush inside callback.
+        sessionCleaner.clearAllCookies {
+            scope.launch {
+                val stillLoggedOut = stateMutex.withLock {
+                    if (authEpoch.get() == logoutEpoch) {
+                        tokenStore.clearAuthToken()
+                        repository.clearPrivatePortfolioData()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stillLoggedOut) {
+                    runCatching { repository.refreshAllWidgets() }
+                }
+            }
         }
     }
 

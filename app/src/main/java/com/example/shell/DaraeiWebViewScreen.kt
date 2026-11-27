@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.bridge.AndroidWebSessionCleaner
 import com.example.bridge.DaraeiJsBridge
 import com.example.config.DaraeiConfig
 import com.example.ui.theme.EmeraldBright
@@ -106,6 +107,7 @@ fun DaraeiWebViewScreen(
     pendingAuthError: String? = null,
     onAuthTokenDelivered: () -> Unit,
     onAuthErrorConsumed: () -> Unit = {},
+    onExplicitLogout: () -> Unit = {},
     onPwaThemeDetected: (bgColorHex: String, isDark: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -133,6 +135,7 @@ fun DaraeiWebViewScreen(
     var showLocalSplash by remember { mutableStateOf(true) }
 
     var lastDeliveredToken by remember { mutableStateOf<String?>(null) }
+    var jsBridgeRef by remember { mutableStateOf<DaraeiJsBridge?>(null) }
 
     // Wait briefly until the 3D coin is smoothly mid-flight before loading the heavy main WebView
     // so Chromium's shared GPU/renderer thread never stalls mid-splash.
@@ -267,6 +270,7 @@ fun DaraeiWebViewScreen(
         val wv = webViewRef ?: return@LaunchedEffect
         if (!isLoading && DaraeiConfig.isTrustedOriginUrl(currentPageUrl) && token != lastDeliveredToken) {
             lastDeliveredToken = token
+            jsBridgeRef?.onNativeLoginAccepted(token)
             deliverAuthTokenToPwa(wv, token)
             onAuthTokenDelivered()
         }
@@ -336,8 +340,17 @@ fun DaraeiWebViewScreen(
                         },
                         onAuthCleared = {
                             lastDeliveredToken = null
+                            onExplicitLogout()
+                            val activeWebView = webViewRef
+                            if (activeWebView != null && DaraeiConfig.isTrustedOriginUrl(currentPageUrl)) {
+                                activeWebView.evaluateJavascript(
+                                    AndroidWebSessionCleaner.CLEAR_WEB_AUTH_STORAGE_JS,
+                                    null,
+                                )
+                            }
                         },
                     )
+                    jsBridgeRef = jsBridge
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                         WebViewCompat.addWebMessageListener(
                             this,
@@ -410,6 +423,7 @@ fun DaraeiWebViewScreen(
                                 val token = pendingAuthToken
                                 if (!token.isNullOrBlank() && view != null && token != lastDeliveredToken) {
                                     lastDeliveredToken = token
+                                    jsBridgeRef?.onNativeLoginAccepted(token)
                                     deliverAuthTokenToPwa(view, token)
                                     onAuthTokenDelivered()
                                 }
@@ -772,12 +786,19 @@ private const val PWA_STATE_SYNC_JS = """
       lastPayload = sig;
       if (isExplicitLogout && !tok) {
         window.DaraeiBridge.postMessage(JSON.stringify({ type: 'clearAuthToken' }));
+        window.DaraeiBridge.postMessage(JSON.stringify({
+          type: 'syncPwaState',
+          authToken: '',
+          pwaStateJson: '',
+          explicitLogout: true
+        }));
+        return;
       }
       window.DaraeiBridge.postMessage(JSON.stringify({
         type: 'syncPwaState',
         authToken: tok,
         pwaStateJson: st,
-        explicitLogout: isExplicitLogout
+        explicitLogout: false
       }));
     } catch (e) {}
   }

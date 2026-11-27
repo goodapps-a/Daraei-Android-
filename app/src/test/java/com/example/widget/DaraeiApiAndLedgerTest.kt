@@ -122,9 +122,7 @@ class DaraeiApiAndLedgerTest {
         val schemeCallback = DaraeiConfig.parseAuthCallback(
             "daraei://auth-callback?code=$validSchemeCode",
         )
-        assertNotNull(schemeCallback)
-        assertEquals(validSchemeCode, schemeCallback!!.exchangeCode)
-        assertEquals(null, schemeCallback.token)
+        assertEquals(null, schemeCallback)
     }
 
     @Test

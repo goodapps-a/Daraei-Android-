@@ -147,7 +147,7 @@ class ProductionHardeningTest {
         )
         assertEquals(1, cacheStore.loadPortfolio().holdings.size)
 
-        val repo = DaraeiWidgetRepository(context)
+        val repo = DaraeiWidgetRepository(context, onRefreshWidgets = {})
         val emptyHoldingsJson = """{"holdings":[],"featured":["usd"],"featuredCustomized":true}"""
         runCatching { repo.ingestPwaLocalStorageState(authToken = null, pwaStateJson = emptyHoldingsJson) }
 

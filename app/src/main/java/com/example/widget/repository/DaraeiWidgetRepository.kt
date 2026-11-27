@@ -69,10 +69,13 @@ data class PortfolioWidgetUiState(
  * encrypted token reads, per-widget selections & themes, local JSON & icon cache, and Glance
  * widget updates. Never injects fake or sample numbers.
  */
-class DaraeiWidgetRepository(context: Context) {
+class DaraeiWidgetRepository(
+    context: Context,
+    private val tokenStore: SecureTokenStore = SecureTokenStore(context.applicationContext),
+    private val onRefreshWidgets: (suspend () -> Unit)? = null,
+) {
 
     private val appContext = context.applicationContext
-    private val tokenStore = SecureTokenStore(appContext)
     private val cacheStore = WidgetCacheStore(appContext)
     private val selectionStore = WidgetSelectionStore(appContext)
     private val apiService = DaraeiWidgetApiService()
@@ -281,8 +284,9 @@ class DaraeiWidgetRepository(context: Context) {
             parsed.privacyMode?.let { tokenStore.savePrivacyMode(it) }
             parsed.isDarkTheme?.let { selectionStore.saveLastPwaDarkMode(it) }
 
+            val needsLivePrices = parsed.hasHoldingsField && parsed.transactions.isNotEmpty()
             val cachedPrices = cacheStore.loadWatchlist().items
-            val liveItems = if (cachedPrices.isEmpty() && networkMonitor.isCurrentlyOnline()) {
+            val liveItems = if (needsLivePrices && cachedPrices.isEmpty() && networkMonitor.isCurrentlyOnline()) {
                 apiService.fetchLivePrices(selectionStore.getFeaturedAssetIds()).orEmpty()
             } else {
                 cachedPrices
@@ -494,6 +498,11 @@ class DaraeiWidgetRepository(context: Context) {
     }
 
     suspend fun refreshAllWidgets() {
+        val customRefresher = onRefreshWidgets
+        if (customRefresher != null) {
+            customRefresher()
+            return
+        }
         WatchlistWidget().updateAll(appContext)
         PortfolioWidget().updateAll(appContext)
         SingleAssetWidget().updateAll(appContext)

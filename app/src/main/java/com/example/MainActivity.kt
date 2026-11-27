@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
                         pendingAuthError = pendingAuthError,
                         onAuthTokenDelivered = { pendingAuthToken = null },
                         onAuthErrorConsumed = { pendingAuthError = null },
+                        onExplicitLogout = { handleExplicitLogout() },
                         onPwaThemeDetected = { bgHex, isDark ->
                             isPwaDarkMode = isDark
                             pwaBackgroundColor = parseSafeColor(bgHex, isDark)
@@ -114,6 +115,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleExplicitLogout() {
+        authCallbackCoordinator.invalidateInFlightCallbacks()
+        pendingAuthToken = null
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         val dataUri = intent?.dataString
         val parsedAuth = DaraeiConfig.parseAuthCallback(dataUri)
@@ -131,6 +137,7 @@ class MainActivity : ComponentActivity() {
                         pendingAuthError = outcome.errorKey
                     }
                     AuthCallbackOutcome.DuplicateIgnored,
+                    AuthCallbackOutcome.CancelledByLogout,
                     AuthCallbackOutcome.NotAuthCallback -> Unit
                 }
             }

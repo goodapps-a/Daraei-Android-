@@ -41,14 +41,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Explicit custom scheme for OAuth fallback callback and widget deep links -->
+            <!-- Explicit custom scheme for non-auth widget deep links only (OAuth uses Verified HTTPS App Links) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:host="auth-callback"
-                    android:scheme="daraei" />
                 <data
                     android:host="open"
                     android:scheme="daraei" />
