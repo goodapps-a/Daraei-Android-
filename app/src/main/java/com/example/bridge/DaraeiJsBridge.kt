@@ -27,13 +27,14 @@ import org.json.JSONObject
 class DaraeiJsBridge(
     context: Context,
     private val onThemeUpdate: (bgColorHex: String, isDark: Boolean) -> Unit,
+    private val onAuthCleared: () -> Unit = {},
+    private val tokenStore: SecureTokenStore = SecureTokenStore(context.applicationContext),
+    private val repository: DaraeiWidgetRepository = DaraeiWidgetRepository(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val tokenStore = SecureTokenStore(appContext)
     private val selectionStore = WidgetSelectionStore(appContext)
-    private val repository = DaraeiWidgetRepository(appContext)
 
     /**
      * Entry point called by `WebViewCompat.addWebMessageListener`.
@@ -53,7 +54,8 @@ class DaraeiJsBridge(
             CMD_SYNC_PWA_STATE -> {
                 val authToken = json.optString("authToken", "").trim().takeIf { it.isNotEmpty() }
                 val pwaStateJson = json.optString("pwaStateJson", "").takeIf { it.isNotBlank() }
-                syncPwaState(authToken, pwaStateJson)
+                val explicitLogout = json.optBoolean("explicitLogout", false)
+                syncPwaState(authToken, pwaStateJson, explicitLogout)
                 true
             }
             CMD_THEME_CHANGED -> {
@@ -76,15 +78,18 @@ class DaraeiJsBridge(
         }
     }
 
-    private fun syncPwaState(authToken: String?, pwaStateJson: String?) {
+    private fun syncPwaState(
+        authToken: String?,
+        pwaStateJson: String?,
+        explicitLogout: Boolean,
+    ) {
         val previousToken = tokenStore.getAuthToken()
         val normalizedToken = authToken?.takeIf { DaraeiConfig.isValidAuthToken(it) }
         val tokenChanged = normalizedToken != previousToken
 
-        if (authToken == null && !previousToken.isNullOrBlank()) {
-            tokenStore.clearAuthToken()
+        if (explicitLogout && authToken == null) {
+            clearAuthToken()
             scope.launch {
-                repository.clearPrivatePortfolioData()
                 repository.ingestPwaLocalStorageState(null, pwaStateJson)
             }
             return
@@ -101,8 +106,14 @@ class DaraeiJsBridge(
 
     private fun clearAuthToken() {
         tokenStore.clearAuthToken()
+        repository.clearPrivatePortfolioData()
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.removeSessionCookies(null)
+            cm.flush()
+        }
+        mainHandler.post { onAuthCleared() }
         scope.launch {
-            repository.clearPrivatePortfolioData()
             repository.refreshAllWidgets()
         }
     }

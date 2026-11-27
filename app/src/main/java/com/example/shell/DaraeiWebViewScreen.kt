@@ -334,6 +334,9 @@ fun DaraeiWebViewScreen(
                         onThemeUpdate = { bgHex, isDark ->
                             onPwaThemeDetected(bgHex, isDark)
                         },
+                        onAuthCleared = {
+                            lastDeliveredToken = null
+                        },
                     )
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                         WebViewCompat.addWebMessageListener(
@@ -709,6 +712,7 @@ private fun deliverAuthTokenToPwa(webView: WebView, token: String) {
     val script = """
         (function() {
           try {
+            window.__daraeiHadAuthToken = true;
             localStorage.setItem('darayi-auth-token', $quotedToken);
             if (typeof checkSession === 'function') {
               checkSession(true);
@@ -745,42 +749,67 @@ private const val PWA_STATE_SYNC_JS = """
   if (window.__daraeiStateSyncInstalled) return;
   window.__daraeiStateSyncInstalled = true;
   var lastPayload = '';
+  if (localStorage.getItem('darayi-auth-token')) {
+    window.__daraeiHadAuthToken = true;
+  }
   function isWatchedKey(k) {
     return k === 'darayi-v5' || k === 'darayi-auth-token' || k === 'darayi-guest-v1' ||
       (typeof k === 'string' && k.indexOf('darayi-acct-') === 0);
   }
-  function pushState() {
+  function pushState(forceLogout) {
     try {
       if (!window.DaraeiBridge || typeof window.DaraeiBridge.postMessage !== 'function') return;
       var tok = localStorage.getItem('darayi-auth-token') || '';
       var st = localStorage.getItem('darayi-v5') || '';
-      var sig = tok + '|' + st;
+      var isExplicitLogout = !!forceLogout || (!!window.__daraeiHadAuthToken && !tok);
+      if (tok) {
+        window.__daraeiHadAuthToken = true;
+      } else if (isExplicitLogout) {
+        window.__daraeiHadAuthToken = false;
+      }
+      var sig = tok + '|' + st + '|' + (isExplicitLogout ? '1' : '0');
       if (sig === lastPayload) return;
       lastPayload = sig;
+      if (isExplicitLogout && !tok) {
+        window.DaraeiBridge.postMessage(JSON.stringify({ type: 'clearAuthToken' }));
+      }
       window.DaraeiBridge.postMessage(JSON.stringify({
         type: 'syncPwaState',
         authToken: tok,
-        pwaStateJson: st
+        pwaStateJson: st,
+        explicitLogout: isExplicitLogout
       }));
     } catch (e) {}
   }
-  pushState();
+  pushState(false);
   var origSetItem = Storage.prototype.setItem;
   Storage.prototype.setItem = function(k, v) {
     origSetItem.apply(this, arguments);
-    if (isWatchedKey(k)) {
-      setTimeout(pushState, 80);
+    if (k === 'darayi-auth-token' && (!v || String(v).trim() === '')) {
+      setTimeout(function() { pushState(true); }, 60);
+    } else if (isWatchedKey(k)) {
+      setTimeout(function() { pushState(false); }, 80);
     }
   };
   var origRemoveItem = Storage.prototype.removeItem;
   Storage.prototype.removeItem = function(k) {
     origRemoveItem.apply(this, arguments);
-    if (isWatchedKey(k)) {
-      setTimeout(pushState, 80);
+    if (k === 'darayi-auth-token') {
+      setTimeout(function() { pushState(true); }, 60);
+    } else if (isWatchedKey(k)) {
+      setTimeout(function() { pushState(false); }, 80);
     }
   };
-  window.addEventListener('storage', pushState);
-  document.addEventListener('visibilitychange', pushState);
+  var origClear = Storage.prototype.clear;
+  Storage.prototype.clear = function() {
+    var had = !!localStorage.getItem('darayi-auth-token');
+    origClear.apply(this, arguments);
+    if (had) {
+      setTimeout(function() { pushState(true); }, 60);
+    }
+  };
+  window.addEventListener('storage', function() { pushState(false); });
+  document.addEventListener('visibilitychange', function() { pushState(false); });
 })();
 """
 

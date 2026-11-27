@@ -188,7 +188,7 @@ class DaraeiWidgetApiService(
             )
             when (response.code()) {
                 400 -> return AppAuthExchangeResult.InvalidCode
-                401, 410 -> return AppAuthExchangeResult.ExpiredOrReused
+                401, 409, 410 -> return AppAuthExchangeResult.ExpiredOrReused
                 429 -> return AppAuthExchangeResult.RateLimited
             }
             if (!response.isSuccessful) {
@@ -197,7 +197,13 @@ class DaraeiWidgetApiService(
             val raw = response.body()?.string() ?: return AppAuthExchangeResult.ServerError(response.code())
             val json = runCatching { JSONObject(raw) }.getOrNull()
                 ?: return AppAuthExchangeResult.ServerError(response.code())
-            val token = json.optString("token", "").trim()
+            val dataObj = json.optJSONObject("data")
+            val token = listOf(
+                json.optString("token", ""),
+                json.optString("sessionToken", ""),
+                dataObj?.optString("token", "").orEmpty(),
+                dataObj?.optString("sessionToken", "").orEmpty(),
+            ).firstOrNull { it.isNotBlank() }?.trim().orEmpty()
             if (DaraeiConfig.isValidAuthToken(token)) {
                 AppAuthExchangeResult.Success(token)
             } else {

@@ -43,10 +43,13 @@ class ProductionHardeningTest {
     fun jsBridge_enforcesMainFrameAndTrustedOriginAndCommandAllowlist() {
         var detectedThemeHex: String? = null
         var detectedDark: Boolean? = null
-        val bridge = DaraeiJsBridge(context) { hex, isDark ->
-            detectedThemeHex = hex
-            detectedDark = isDark
-        }
+        val bridge = DaraeiJsBridge(
+            context = context,
+            onThemeUpdate = { hex, isDark ->
+                detectedThemeHex = hex
+                detectedDark = isDark
+            },
+        )
 
         val validThemeMsg = """{"type":"onThemeChanged","bgColorHex":"#0B0D11","isDark":true}"""
 

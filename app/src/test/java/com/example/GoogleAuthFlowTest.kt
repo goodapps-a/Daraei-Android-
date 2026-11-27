@@ -1,7 +1,10 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.example.bridge.DaraeiJsBridge
 import com.example.bridge.SecureTokenStore
 import com.example.config.DaraeiConfig
 import com.example.shell.AuthCallbackCoordinator
@@ -9,6 +12,10 @@ import com.example.shell.AuthCallbackOutcome
 import com.example.widget.api.AppAuthExchangeResult
 import com.example.widget.api.DaraeiWidgetApiService
 import com.example.widget.api.UserDataFetchResult
+import com.example.widget.cache.WidgetCacheStore
+import com.example.widget.model.PortfolioHoldingInput
+import com.example.widget.model.PortfolioSnapshot
+import com.example.widget.repository.DaraeiWidgetRepository
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -113,13 +120,23 @@ class GoogleAuthFlowTest {
     }
 
     @Test
-    fun exchangeAppAuthCode_mapsHttpErrorsAndNetworkFailuresAccurately() = runTest {
+    fun exchangeAppAuthCode_mapsExpiredReusedRateLimitAndNetworkErrorsAccurately() = runTest {
         val validCode = "otc_256bit_entropy_fedcba9876543210fedcba9876543210"
 
         val expiredApi = buildInterceptedApiService { req, _ ->
             jsonResponse(req, 401, """{"ok":false,"error":"expired_or_used"}""")
         }
         assertEquals(AppAuthExchangeResult.ExpiredOrReused, expiredApi.exchangeAppAuthCodeResult(validCode))
+
+        val reusedConflictApi = buildInterceptedApiService { req, _ ->
+            jsonResponse(req, 409, """{"ok":false,"error":"already_used"}""")
+        }
+        assertEquals(AppAuthExchangeResult.ExpiredOrReused, reusedConflictApi.exchangeAppAuthCodeResult(validCode))
+
+        val goneApi = buildInterceptedApiService { req, _ ->
+            jsonResponse(req, 410, """{"ok":false,"error":"expired"}""")
+        }
+        assertEquals(AppAuthExchangeResult.ExpiredOrReused, goneApi.exchangeAppAuthCodeResult(validCode))
 
         val badReqApi = buildInterceptedApiService { req, _ ->
             jsonResponse(req, 400, """{"ok":false,"error":"invalid_code"}""")
@@ -149,7 +166,7 @@ class GoogleAuthFlowTest {
     }
 
     @Test
-    fun coordinator_rejectsDuplicateCallbackDeliveryAndHandlesCancellation() = runTest {
+    fun coordinator_rejectsDuplicateCallbackDeliveryHandlesErrorsWithoutLeakingCode() = runTest {
         val callCount = AtomicInteger(0)
         val validCode = "otc_unique_callback_code_0123456789abcdef0123456789"
         val issuedToken = "daraei_exchanged_token_0123456789abcdef"
@@ -181,6 +198,21 @@ class GoogleAuthFlowTest {
         assertEquals(AuthCallbackOutcome.AuthFailed("denied", DaraeiConfig.BASE_URL), cancelled)
         assertEquals(1, callCount.get())
 
+        // Expired / network errors map to safe keys that never include the secret code
+        val expiredCode = "otc_expired_code_secret_0123456789abcdef0123456789"
+        val expiredCoordinator = AuthCallbackCoordinator { AppAuthExchangeResult.ExpiredOrReused }
+        val expiredOutcome = expiredCoordinator.handleCallbackUri(
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$expiredCode",
+        ) as AuthCallbackOutcome.AuthFailed
+        assertEquals("expired", expiredOutcome.errorKey)
+        assertFalse(expiredOutcome.errorKey.contains(expiredCode))
+
+        val networkCoordinator = AuthCallbackCoordinator { AppAuthExchangeResult.NetworkError }
+        val networkOutcome = networkCoordinator.handleCallbackUri(
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=otc_network_fail_code_0123456789abcdef0123456789",
+        ) as AuthCallbackOutcome.AuthFailed
+        assertEquals("network", networkOutcome.errorKey)
+
         // Non-auth URL returns NotAuthCallback
         assertEquals(
             AuthCallbackOutcome.NotAuthCallback,
@@ -210,6 +242,100 @@ class GoogleAuthFlowTest {
         store.clearAuthToken()
         assertFalse(store.hasAuthToken())
         assertNull(store.getAuthToken())
+    }
+
+    @Test
+    fun jsBridge_logoutClearsTokenAndPrivatePortfolioWhileInitialEmptySyncPreservesFreshLogin() {
+        val store = SecureTokenStore(context) { testAesKey }
+        val cache = WidgetCacheStore(context)
+        val freshToken = "daraei_fresh_login_token_0123456789abcdef"
+        store.saveAuthToken(freshToken)
+        cache.savePortfolio(
+            PortfolioSnapshot(
+                holdings = listOf(
+                    PortfolioHoldingInput(
+                        id = "btc",
+                        name = "بیت‌کوین",
+                        symbol = "BTC",
+                        quantity = 0.5,
+                        averageBuyPrice = 5_000_000_000.0,
+                        currentPrice = 5_500_000_000.0,
+                    ),
+                ),
+                lastUpdatedEpochMillis = 1_700_000_000_000L,
+            ),
+        )
+
+        val bridge = DaraeiJsBridge(
+            context = context,
+            onThemeUpdate = { _, _ -> },
+            tokenStore = store,
+            repository = DaraeiWidgetRepository(context),
+        )
+
+        // 1. Non-explicit empty sync before localStorage receives the fresh token must NOT wipe login
+        assertTrue(
+            bridge.handleWebMessage(
+                rawJson = """{"type":"syncPwaState","authToken":"","pwaStateJson":"","explicitLogout":false}""",
+                sourceOrigin = DaraeiConfig.trustedOrigin,
+                isMainFrame = true,
+            ),
+        )
+        assertEquals(freshToken, store.getAuthToken())
+        assertEquals(1, cache.loadPortfolio().holdings.size)
+
+        // 2. Explicit logout command MUST clear token and cached private portfolio immediately
+        assertTrue(
+            bridge.handleWebMessage(
+                rawJson = """{"type":"clearAuthToken"}""",
+                sourceOrigin = DaraeiConfig.trustedOrigin,
+                isMainFrame = true,
+            ),
+        )
+        assertNull(store.getAuthToken())
+        assertTrue(cache.loadPortfolio().holdings.isEmpty())
+    }
+
+    @Test
+    fun appLinksManifest_matchesExactCallbackPathAndRejectsOtherHttpsPaths() {
+        val pm = context.packageManager
+
+        val validAppLinkIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://darayi.clearworks.workers.dev/auth/app-callback?code=otc_1234567890abcdef1234567890abcdef"),
+        ).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setPackage(context.packageName)
+        }
+        val validMatches = pm.queryIntentActivities(validAppLinkIntent, 0)
+        assertTrue(
+            "Expected MainActivity to match exact App Link /auth/app-callback",
+            validMatches.any { it.activityInfo.name == MainActivity::class.java.name },
+        )
+
+        val unrelatedPathIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://darayi.clearworks.workers.dev/portfolio"),
+        ).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setPackage(context.packageName)
+        }
+        assertTrue(
+            "App Link filter must stay scoped only to /auth/app-callback",
+            pm.queryIntentActivities(unrelatedPathIntent, 0).isEmpty(),
+        )
+
+        val untrustedHostIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://evil.example.com/auth/app-callback?code=otc_1234567890abcdef1234567890abcdef"),
+        ).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setPackage(context.packageName)
+        }
+        assertTrue(
+            "Untrusted HTTPS host must never match MainActivity",
+            pm.queryIntentActivities(untrustedHostIntent, 0).isEmpty(),
+        )
     }
 
     @Test
