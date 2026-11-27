@@ -50,11 +50,19 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Use the last known PWA theme if available; otherwise match the phone's current Dark/Light
-        // mode so launch background, local CoinSplash, and system bars never flash the wrong color.
+        // Follow the phone's current Dark/Light mode on first launch and whenever the user toggles
+        // system Dark Mode; otherwise preserve any explicit theme choice made inside the PWA.
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val initialDark = WidgetSelectionStore(this).getLastPwaDarkMode() ?: systemDark
+        val selectionStore = WidgetSelectionStore(this)
+        val lastSystemDark = selectionStore.getLastSystemDarkMode()
+        val initialDark = if (lastSystemDark == null || lastSystemDark != systemDark) {
+            selectionStore.saveLastSystemDarkMode(systemDark)
+            selectionStore.saveLastPwaDarkMode(systemDark)
+            systemDark
+        } else {
+            selectionStore.getLastPwaDarkMode() ?: systemDark
+        }
         isPwaDarkMode = initialDark
         val initialBg = if (initialDark) DEFAULT_DARK_BG else DEFAULT_LIGHT_BG
         pwaBackgroundColor = initialBg
@@ -82,6 +90,8 @@ class MainActivity : ComponentActivity() {
                     DaraeiWebViewScreen(
                         targetUrl = activeUrl,
                         initialDarkMode = initialDark,
+                        systemDarkMode = systemDark,
+                        isPwaDarkMode = isPwaDarkMode,
                         pwaBackgroundColor = pwaBackgroundColor,
                         pendingAuthToken = pendingAuthToken,
                         pendingAuthError = pendingAuthError,

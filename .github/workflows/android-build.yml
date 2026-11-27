@@ -141,6 +141,14 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+          DEBUG_SHA256="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>/dev/null | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          if [ -n "$DEBUG_SHA256" ]; then
+            echo "DEBUG_CERT_SHA256=$DEBUG_SHA256" >> "$GITHUB_ENV"
+            {
+              echo "- **App Links SHA-256 (for \`/.well-known/assetlinks.json\`):** \`${DEBUG_SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Run unit & Robolectric tests
         run: gradle :app:testDebugUnitTest --stacktrace
 

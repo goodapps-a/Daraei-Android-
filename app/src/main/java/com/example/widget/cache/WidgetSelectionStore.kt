@@ -114,6 +114,18 @@ class WidgetSelectionStore(context: Context) {
         }
     }
 
+    fun saveLastSystemDarkMode(isDark: Boolean) {
+        prefs.edit().putBoolean(KEY_LAST_SYSTEM_DARK, isDark).commit()
+    }
+
+    fun getLastSystemDarkMode(): Boolean? {
+        return if (prefs.contains(KEY_LAST_SYSTEM_DARK)) {
+            prefs.getBoolean(KEY_LAST_SYSTEM_DARK, false)
+        } else {
+            null
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "daraei_widget_selection_prefs"
         private const val KEY_THEME_PREFIX = "widget_theme_"
@@ -122,6 +134,7 @@ class WidgetSelectionStore(context: Context) {
         private const val KEY_FEATURED_IDS = "featured_asset_ids"
         private const val KEY_FEATURED_EXPLICITLY_SET = "featured_asset_ids_explicit"
         private const val KEY_LAST_PWA_DARK = "last_pwa_dark_mode"
+        private const val KEY_LAST_SYSTEM_DARK = "last_system_dark_mode"
         private const val DELIMITER = "\u001F"
     }
 }

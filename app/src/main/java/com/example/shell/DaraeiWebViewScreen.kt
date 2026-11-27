@@ -32,6 +32,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -75,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,6 +104,8 @@ import org.json.JSONObject
 fun DaraeiWebViewScreen(
     targetUrl: String,
     initialDarkMode: Boolean,
+    systemDarkMode: Boolean = initialDarkMode,
+    isPwaDarkMode: Boolean = initialDarkMode,
     pwaBackgroundColor: Color,
     pendingAuthToken: String?,
     pendingAuthError: String? = null,
@@ -126,8 +130,8 @@ fun DaraeiWebViewScreen(
     var hasMainFrameError by remember { mutableStateOf(false) }
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
 
-    // Local exact CoinSplash v3 state: plays immediately from local assets and holds cleanly on
-    // its final resting frame until the live website finishes loading.
+    // Local exact CoinSplash v3 state: plays completely uninterrupted at 60fps from local assets,
+    // then hands 100% of Chromium's GPU/renderer thread to the live PWA load once landed.
     var isInitialSiteReady by remember { mutableStateOf(false) }
     var splashFirstFrameDrawn by remember { mutableStateOf(false) }
     var mainWebViewLoadStarted by remember { mutableStateOf(false) }
@@ -137,27 +141,30 @@ fun DaraeiWebViewScreen(
     var lastDeliveredToken by remember { mutableStateOf<String?>(null) }
     var jsBridgeRef by remember { mutableStateOf<DaraeiJsBridge?>(null) }
 
-    // Wait briefly until the 3D coin is smoothly mid-flight before loading the heavy main WebView
-    // so Chromium's shared GPU/renderer thread never stalls mid-splash.
-    LaunchedEffect(splashFirstFrameDrawn, webViewRef) {
+    // Safety timer so even if WebGL is unavailable or slow to report reached_end, the main
+    // WebView is guaranteed to start loading promptly.
+    LaunchedEffect(Unit) {
+        delay(2600L)
+        if (!splashReachedEnd) {
+            splashReachedEnd = true
+        }
+    }
+
+    // Start loading the heavy main PWA WebView ONLY AFTER the 3D coin toss finishes and stops its
+    // rAF loop (raf = 0). Because Android WebViews share one Chromium GPU/renderer thread, loading
+    // the live site mid-spin causes frame drops and mid-air freezes.
+    LaunchedEffect(splashReachedEnd, webViewRef) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (mainWebViewLoadStarted) return@LaunchedEffect
-        if (!splashFirstFrameDrawn) {
-            delay(450L)
-        } else {
-            delay(350L)
-        }
-        if (!mainWebViewLoadStarted) {
-            mainWebViewLoadStarted = true
-            wv.loadUrl(targetUrl)
-        }
+        if (!splashReachedEnd || mainWebViewLoadStarted) return@LaunchedEffect
+        mainWebViewLoadStarted = true
+        wv.loadUrl(targetUrl)
     }
 
     // Defer background widget sync, heavy localStorage parsing, AND immediately destroy the splash
     // WebView + WebGL context as soon as the splash fades out so zero memory/GPU leaks remain.
     LaunchedEffect(showLocalSplash) {
         if (!showLocalSplash) {
-            delay(360L)
+            delay(320L)
             splashWebViewRef?.let { swv ->
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                     runCatching {
@@ -181,21 +188,18 @@ fun DaraeiWebViewScreen(
     }
 
     // Safety fallback so slow or offline connections never trap the user on the splash screen
-    LaunchedEffect(Unit) {
-        delay(6500L)
+    LaunchedEffect(mainWebViewLoadStarted) {
+        if (!mainWebViewLoadStarted) return@LaunchedEffect
+        delay(5500L)
         if (!isInitialSiteReady) {
             isInitialSiteReady = true
         }
     }
 
-    // Release the held final frame of local CoinSplash as soon as BOTH animation end AND site load complete
+    // Single smooth fade-out once BOTH the coin animation has landed AND the live site is ready
     LaunchedEffect(isInitialSiteReady, splashReachedEnd, hasMainFrameError) {
         if ((isInitialSiteReady || hasMainFrameError) && splashReachedEnd && showLocalSplash) {
-            splashWebViewRef?.evaluateJavascript(
-                "window.__releaseSplash && window.__releaseSplash();",
-                null,
-            )
-            delay(340L)
+            delay(80L)
             showLocalSplash = false
         }
     }
@@ -265,10 +269,15 @@ fun DaraeiWebViewScreen(
     }
 
     // Deliver auth token returned from Chrome Custom Tab or Verified App Link exactly once
-    LaunchedEffect(pendingAuthToken, isLoading, currentPageUrl) {
+    LaunchedEffect(pendingAuthToken, isLoading, currentPageUrl, isInitialSiteReady) {
         val token = pendingAuthToken ?: return@LaunchedEffect
         val wv = webViewRef ?: return@LaunchedEffect
-        if (!isLoading && DaraeiConfig.isTrustedOriginUrl(currentPageUrl) && token != lastDeliveredToken) {
+        if (
+            !isLoading &&
+            DaraeiConfig.isTrustedOriginUrl(currentPageUrl) &&
+            DaraeiConfig.isTrustedOriginUrl(wv.url) &&
+            token != lastDeliveredToken
+        ) {
             lastDeliveredToken = token
             jsBridgeRef?.onNativeLoginAccepted(token)
             deliverAuthTokenToPwa(wv, token)
@@ -305,6 +314,8 @@ fun DaraeiWebViewScreen(
     }
 
     val customTabToolbarColor = pwaBackgroundColor.toArgb()
+    val latestCustomTabToolbarColor by rememberUpdatedState(customTabToolbarColor)
+    val latestIsPwaDarkMode by rememberUpdatedState(isPwaDarkMode)
 
     Box(
         modifier = modifier
@@ -365,6 +376,16 @@ fun DaraeiWebViewScreen(
                         }
                     }
 
+                    // Run before any page <script> on the trusted Daraei origin to suppress the
+                    // duplicate remote splash and align localStorage theme with phone Dark Mode.
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        WebViewCompat.addDocumentStartJavaScript(
+                            this,
+                            buildDocumentStartThemeAndSplashJs(systemDarkMode),
+                            setOf(DaraeiConfig.trustedOrigin),
+                        )
+                    }
+
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
@@ -379,11 +400,11 @@ fun DaraeiWebViewScreen(
                                         ctx.getString(R.string.google_login_opening),
                                         Toast.LENGTH_SHORT,
                                     ).show()
-                                    openInCustomTab(ctx, action.url, customTabToolbarColor)
+                                    openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     true
                                 }
                                 is NavigationAction.OpenExternalInCustomTab -> {
-                                    openInCustomTab(ctx, action.url, customTabToolbarColor)
+                                    openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     true
                                 }
                                 is NavigationAction.OpenSystemIntent -> {
@@ -411,22 +432,31 @@ fun DaraeiWebViewScreen(
                             super.onPageFinished(view, url)
                             currentPageUrl = url
                             isLoading = false
-                            isInitialSiteReady = true
                             canGoBack = view?.canGoBack() == true
                             CookieManager.getInstance().flush()
-                            if (DaraeiConfig.isTrustedOriginUrl(url)) {
-                                view?.evaluateJavascript(SKIP_REMOTE_SPLASH_JS, null)
-                                view?.evaluateJavascript(THEME_OBSERVER_JS, null)
+                            if (DaraeiConfig.isTrustedOriginUrl(url) && view != null) {
+                                view.evaluateJavascript(SKIP_REMOTE_SPLASH_JS, null)
+                                view.evaluateJavascript(
+                                    buildPostLoadSystemThemeSyncJs(systemDarkMode),
+                                ) { rawResult ->
+                                    val status = rawResult?.trim()?.trim('"')
+                                    if (status != "reloading") {
+                                        view.evaluateJavascript(THEME_OBSERVER_JS, null)
+                                        isInitialSiteReady = true
+                                    }
+                                }
                                 if (!showLocalSplash) {
-                                    view?.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                                    view.evaluateJavascript(PWA_STATE_SYNC_JS, null)
                                 }
                                 val token = pendingAuthToken
-                                if (!token.isNullOrBlank() && view != null && token != lastDeliveredToken) {
+                                if (!token.isNullOrBlank() && token != lastDeliveredToken) {
                                     lastDeliveredToken = token
                                     jsBridgeRef?.onNativeLoginAccepted(token)
                                     deliverAuthTokenToPwa(view, token)
                                     onAuthTokenDelivered()
                                 }
+                            } else {
+                                isInitialSiteReady = true
                             }
                         }
 
@@ -449,7 +479,6 @@ fun DaraeiWebViewScreen(
                             loadProgress = newProgress
                             if (newProgress >= 100) {
                                 isLoading = false
-                                isInitialSiteReady = true
                             }
                         }
 
@@ -491,9 +520,9 @@ fun DaraeiWebViewScreen(
                                 when (val action = WebViewNavigationPolicy.decide(hitUrl)) {
                                     NavigationAction.LoadInWebView -> view.loadUrl(hitUrl)
                                     is NavigationAction.OpenOAuthInCustomTab ->
-                                        openInCustomTab(ctx, action.url, customTabToolbarColor)
+                                        openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     is NavigationAction.OpenExternalInCustomTab ->
-                                        openInCustomTab(ctx, action.url, customTabToolbarColor)
+                                        openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     is NavigationAction.OpenSystemIntent ->
                                         openSystemIntent(ctx, action.url)
                                     NavigationAction.Block -> Unit
@@ -510,7 +539,8 @@ fun DaraeiWebViewScreen(
                             userAgent = userAgent,
                             contentDisposition = contentDisposition,
                             mimetype = mimetype,
-                            toolbarColor = customTabToolbarColor,
+                            toolbarColor = latestCustomTabToolbarColor,
+                            isDarkMode = latestIsPwaDarkMode,
                         )
                     }
 
@@ -597,16 +627,16 @@ fun DaraeiWebViewScreen(
                     }
                 },
                 onOpenBrowser = {
-                    openInCustomTab(context, DaraeiConfig.BASE_URL, customTabToolbarColor)
+                    openInCustomTab(context, DaraeiConfig.BASE_URL, customTabToolbarColor, isPwaDarkMode)
                 },
             )
         }
 
         // Local exact site 3D CoinSplash v3 overlay: plays immediately at 0ms from local assets
-        // and holds calmly on its final frame until the live website finishes loading.
+        // and fades cleanly in one pass once the live website finishes loading.
         AnimatedVisibility(
             visible = showLocalSplash,
-            exit = fadeOut(animationSpec = tween(durationMillis = 320)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 260)),
         ) {
             val splashMode = if (initialDarkMode) "dark" else "light"
             val splashBgArgb = if (initialDarkMode) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
@@ -753,6 +783,177 @@ private const val SKIP_REMOTE_SPLASH_JS = """
 """
 
 /**
+ * Injected via `WebViewCompat.addDocumentStartJavaScript` strictly on [DaraeiConfig.trustedOrigin]
+ * BEFORE any page script runs so:
+ * 1) The remote splash is suppressed from millisecond 0 (no double splash).
+ * 2) Existing `localStorage['darayi-v5']` or theme keys are aligned with the phone's Dark/Light
+ *    mode before the PWA initializes — while respecting any manual theme toggle made inside the
+ *    PWA until the phone's system Dark Mode itself changes.
+ */
+internal fun buildDocumentStartThemeAndSplashJs(systemDarkMode: Boolean): String {
+    val sysTheme = if (systemDarkMode) "dark" else "light"
+    return """
+(function() {
+  try {
+    sessionStorage.setItem('darayi_splashed', '1');
+    var sysTheme = '$sysTheme';
+    var lastSys = localStorage.getItem('daraei_android_last_sys_theme');
+    if (lastSys !== sysTheme) {
+      localStorage.setItem('daraei_android_last_sys_theme', sysTheme);
+      localStorage.removeItem('daraei_android_manual_theme');
+    }
+    var desired = localStorage.getItem('daraei_android_manual_theme') || sysTheme;
+    window.__daraeiDesiredTheme = desired;
+    var rawState = localStorage.getItem('darayi-v5');
+    if (rawState) {
+      try {
+        var parsed = JSON.parse(rawState);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          var changed = false;
+          if (parsed.theme !== desired) {
+            parsed.theme = desired;
+            changed = true;
+          }
+          if (parsed.settings && typeof parsed.settings === 'object' && parsed.settings.theme !== desired) {
+            parsed.settings.theme = desired;
+            changed = true;
+          }
+          if (changed) {
+            localStorage.setItem('darayi-v5', JSON.stringify(parsed));
+          }
+        }
+      } catch (e) {}
+    }
+    var altKeys = ['darayi-theme', 'daraei-theme', 'theme'];
+    for (var i = 0; i < altKeys.length; i++) {
+      if (localStorage.getItem(altKeys[i]) !== null) {
+        localStorage.setItem(altKeys[i], desired);
+      }
+    }
+  } catch (e) {}
+})();
+""".trimIndent()
+}
+
+/**
+ * Post-load alignment run on `onPageFinished` (while the local splash is still covering) so even
+ * on a brand-new install where `localStorage['darayi-v5']` did not exist prior to first load, a
+ * phone in Dark Mode opens the live PWA in native Dark Mode with zero white flash.
+ *
+ * Returns `"ok"`, `"applied"`, or `"reloading"`.
+ */
+internal fun buildPostLoadSystemThemeSyncJs(systemDarkMode: Boolean): String {
+    val sysTheme = if (systemDarkMode) "dark" else "light"
+    return """
+(function() {
+  try {
+    var sysTheme = '$sysTheme';
+    var lastSys = localStorage.getItem('daraei_android_last_sys_theme');
+    if (lastSys !== sysTheme) {
+      localStorage.setItem('daraei_android_last_sys_theme', sysTheme);
+      localStorage.removeItem('daraei_android_manual_theme');
+    }
+    var desired = localStorage.getItem('daraei_android_manual_theme') || sysTheme;
+    var wantDark = desired === 'dark';
+
+    function detectDark() {
+      var html = document.documentElement;
+      var body = document.body;
+      var attr = (html && html.getAttribute('data-theme')) || (body && body.getAttribute('data-theme')) || '';
+      if (attr === 'dark') return true;
+      if (attr === 'light') return false;
+      if ((html && html.classList.contains('dark')) || (body && body.classList.contains('dark'))) return true;
+      if ((html && html.classList.contains('light')) || (body && body.classList.contains('light'))) return false;
+      var bgStr = (body && getComputedStyle(body).backgroundColor) || (html && getComputedStyle(html).backgroundColor) || '';
+      var m = bgStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (m && (m[4] === undefined || parseFloat(m[4]) > 0)) {
+        var lum = (0.299 * parseInt(m[1], 10) + 0.587 * parseInt(m[2], 10) + 0.114 * parseInt(m[3], 10)) / 255;
+        return lum < 0.45;
+      }
+      return false;
+    }
+
+    if (detectDark() === wantDark) {
+      return 'ok';
+    }
+
+    window.__daraeiAutoSyncingTheme = true;
+    setTimeout(function() { window.__daraeiAutoSyncingTheme = false; }, 900);
+
+    // 1. Try PWA theme functions if exposed globally
+    if (typeof window.setTheme === 'function') {
+      try { window.setTheme(desired); } catch (e) {}
+    } else if (typeof window.applyTheme === 'function') {
+      try { window.applyTheme(desired); } catch (e) {}
+    } else if (typeof window.toggleTheme === 'function') {
+      try { window.toggleTheme(); } catch (e) {}
+    }
+    if (detectDark() === wantDark) {
+      return 'applied';
+    }
+
+    // 2. Try clicking the PWA's own theme toggle button if present
+    var btn = document.querySelector(
+      '#theme-toggle, #themeToggle, #themeBtn, #darkToggle, [data-theme-toggle], [data-action="theme"], [data-action="toggle-theme"], button[onclick*="theme" i], button[aria-label*="تم"], button[aria-label*="تاریک"], button[aria-label*="روشن"], button[aria-label*="شب"], button[title*="تم"], button[title*="تاریک"], button[title*="روشن"], button[title*="شب"]'
+    );
+    if (btn && typeof btn.click === 'function') {
+      try { btn.click(); } catch (e) {}
+    }
+    if (detectDark() === wantDark) {
+      return 'applied';
+    }
+
+    // 3. Persist desired theme into freshly created darayi-v5 / theme keys and apply DOM attributes
+    var updatedStorage = false;
+    var rawState = localStorage.getItem('darayi-v5');
+    if (rawState) {
+      try {
+        var parsed = JSON.parse(rawState);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (parsed.theme !== desired) {
+            parsed.theme = desired;
+            updatedStorage = true;
+          }
+          if (parsed.settings && typeof parsed.settings === 'object' && parsed.settings.theme !== desired) {
+            parsed.settings.theme = desired;
+            updatedStorage = true;
+          }
+          if (updatedStorage) {
+            localStorage.setItem('darayi-v5', JSON.stringify(parsed));
+          }
+        }
+      } catch (e) {}
+    }
+    var altKeys = ['darayi-theme', 'daraei-theme', 'theme'];
+    for (var i = 0; i < altKeys.length; i++) {
+      if (localStorage.getItem(altKeys[i]) !== null && localStorage.getItem(altKeys[i]) !== desired) {
+        localStorage.setItem(altKeys[i], desired);
+        updatedStorage = true;
+      }
+    }
+    if (updatedStorage && sessionStorage.getItem('daraei_theme_reloaded') !== desired) {
+      sessionStorage.setItem('daraei_theme_reloaded', desired);
+      location.reload();
+      return 'reloading';
+    }
+
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-theme', desired);
+      document.documentElement.classList.toggle('dark', wantDark);
+    }
+    if (document.body) {
+      document.body.setAttribute('data-theme', desired);
+      document.body.classList.toggle('dark', wantDark);
+    }
+    return 'applied';
+  } catch (e) {
+    return 'ok';
+  }
+})();
+""".trimIndent()
+}
+
+/**
  * Trusted-origin observer syncing `localStorage['darayi-auth-token']` and `localStorage['darayi-v5']`
  * via origin-bound `WebMessageListener` (`window.DaraeiBridge.postMessage`) whenever the user logs
  * in/out, edits or deletes featured assets, adds/deletes transactions, switches Toman/Rial, or
@@ -836,12 +1037,14 @@ private const val PWA_STATE_SYNC_JS = """
 
 /**
  * Read-only observer injected strictly on the trusted Daraei origin to keep Android's status bar,
- * navigation bar, and WebView backdrop aligned with the PWA's active Light/Dark theme.
+ * navigation bar, and WebView backdrop aligned with the PWA's active Light/Dark theme, while
+ * recording explicit user toggles inside the PWA.
  */
 private const val THEME_OBSERVER_JS = """
 (function() {
   if (window.__daraeiThemeHookInstalled) return;
   window.__daraeiThemeHookInstalled = true;
+  var initialDarkObserved = null;
   function parseRgb(str) {
     var m = str && str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
     if (!m) return null;
@@ -853,7 +1056,7 @@ private const val THEME_OBSERVER_JS = """
       return ('0' + Math.max(0, Math.min(255, c)).toString(16)).slice(-2);
     }).join('');
   }
-  function syncTheme() {
+  function syncTheme(fromMutation) {
     try {
       var bodyBg = parseRgb(getComputedStyle(document.body).backgroundColor);
       var htmlBg = parseRgb(getComputedStyle(document.documentElement).backgroundColor);
@@ -862,8 +1065,15 @@ private const val THEME_OBSERVER_JS = """
       var luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
       var hasDarkClass = document.documentElement.classList.contains('dark') ||
                          document.body.classList.contains('dark') ||
-                         document.documentElement.getAttribute('data-theme') === 'dark';
+                         document.documentElement.getAttribute('data-theme') === 'dark' ||
+                         document.body.getAttribute('data-theme') === 'dark';
       var isDark = hasDarkClass || luminance < 0.45;
+      if (initialDarkObserved === null) {
+        initialDarkObserved = isDark;
+      } else if (fromMutation && !window.__daraeiAutoSyncingTheme && isDark !== initialDarkObserved) {
+        initialDarkObserved = isDark;
+        localStorage.setItem('daraei_android_manual_theme', isDark ? 'dark' : 'light');
+      }
       var hex = toHex(rgb);
       if (window.DaraeiBridge && typeof window.DaraeiBridge.postMessage === 'function') {
         window.DaraeiBridge.postMessage(JSON.stringify({
@@ -874,8 +1084,8 @@ private const val THEME_OBSERVER_JS = """
       }
     } catch (e) {}
   }
-  syncTheme();
-  var obs = new MutationObserver(syncTheme);
+  syncTheme(false);
+  var obs = new MutationObserver(function() { syncTheme(true); });
   obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
   if (document.body) {
     obs.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
@@ -1001,15 +1211,31 @@ private fun ConnectionErrorScreen(
     }
 }
 
-private fun openInCustomTab(context: Context, url: String, toolbarColor: Int) {
+private fun openInCustomTab(
+    context: Context,
+    url: String,
+    toolbarColor: Int,
+    isDarkMode: Boolean = false,
+) {
     try {
         val colorParams = CustomTabColorSchemeParams.Builder()
             .setToolbarColor(toolbarColor)
             .build()
+        val colorScheme = if (isDarkMode) {
+            CustomTabsIntent.COLOR_SCHEME_DARK
+        } else {
+            CustomTabsIntent.COLOR_SCHEME_LIGHT
+        }
         val customTabsIntent = CustomTabsIntent.Builder()
+            .setColorScheme(colorScheme)
             .setDefaultColorSchemeParams(colorParams)
             .setShowTitle(true)
+            .setUrlBarHidingEnabled(false)
             .build()
+        val providerPackage = CustomTabsClient.getPackageName(context, null)
+        if (!providerPackage.isNullOrBlank()) {
+            customTabsIntent.intent.setPackage(providerPackage)
+        }
         customTabsIntent.launchUrl(context, Uri.parse(url))
     } catch (_: ActivityNotFoundException) {
         openSystemIntent(context, url)
@@ -1038,6 +1264,7 @@ private fun handleFileDownload(
     contentDisposition: String?,
     mimetype: String?,
     toolbarColor: Int,
+    isDarkMode: Boolean = false,
 ) {
     val parsed = Uri.parse(url)
     val scheme = parsed.scheme?.lowercase()
@@ -1065,6 +1292,6 @@ private fun handleFileDownload(
         manager.enqueue(request)
         Toast.makeText(context, context.getString(R.string.download_started), Toast.LENGTH_SHORT).show()
     } catch (_: Exception) {
-        openInCustomTab(context, url, toolbarColor)
+        openInCustomTab(context, url, toolbarColor, isDarkMode)
     }
 }

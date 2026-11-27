@@ -632,6 +632,51 @@ class GoogleAuthFlowTest {
     }
 
     @Test
+    fun appLinksManifest_acceptsPackagePinnedChromeIntentFallbackUri() {
+        val code = "otc_chrome_intent_1234567890abcdef1234567890abcd"
+        val chromeIntentUri =
+            "intent://darayi.clearworks.workers.dev/auth/app-callback?code=$code" +
+                "#Intent;scheme=https;package=com.aistudio.daraei.k7m2px;end"
+        val parsedIntent = Intent.parseUri(chromeIntentUri, Intent.URI_INTENT_SCHEME)
+        assertEquals("com.aistudio.daraei.k7m2px", parsedIntent.`package`)
+        assertEquals(
+            "https://darayi.clearworks.workers.dev/auth/app-callback?code=$code",
+            parsedIntent.dataString,
+        )
+
+        val payload = DaraeiConfig.parseAuthCallback(parsedIntent.dataString)
+        assertEquals(code, payload?.exchangeCode)
+        assertNull(payload?.authError)
+
+        // Package name in Robolectric matches application context; rewrite package to test pm resolution
+        parsedIntent.setPackage(context.packageName)
+        val matches = context.packageManager.queryIntentActivities(parsedIntent, 0)
+        assertTrue(
+            "MainActivity must resolve package-pinned https intent:// callback",
+            matches.any { it.activityInfo.name == MainActivity::class.java.name },
+        )
+    }
+
+    @Test
+    fun systemThemeSync_tracksPhoneDarkModeAndBuildsExpectedSyncScripts() {
+        val selectionStore = com.example.widget.cache.WidgetSelectionStore(context)
+        selectionStore.saveLastSystemDarkMode(true)
+        assertEquals(true, selectionStore.getLastSystemDarkMode())
+        selectionStore.saveLastSystemDarkMode(false)
+        assertEquals(false, selectionStore.getLastSystemDarkMode())
+
+        val docStartDark = com.example.shell.buildDocumentStartThemeAndSplashJs(systemDarkMode = true)
+        assertTrue(docStartDark.contains("var sysTheme = 'dark';"))
+        assertTrue(docStartDark.contains("sessionStorage.setItem('darayi_splashed', '1')"))
+        assertTrue(docStartDark.contains("darayi-v5"))
+
+        val postLoadDark = com.example.shell.buildPostLoadSystemThemeSyncJs(systemDarkMode = true)
+        assertTrue(postLoadDark.contains("var sysTheme = 'dark';"))
+        assertTrue(postLoadDark.contains("daraei_android_manual_theme"))
+        assertTrue(postLoadDark.contains("daraei_theme_reloaded"))
+    }
+
+    @Test
     fun buildConfig_preservesApplicationIdAndSafeMinimumVersionCode() {
         assertEquals("com.aistudio.daraei.k7m2px", BuildConfig.APPLICATION_ID)
         assertTrue("VERSION_CODE must be >= 2 to avoid downgrade", BuildConfig.VERSION_CODE >= 2)
