@@ -6,38 +6,21 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -48,8 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -58,8 +41,10 @@ import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.lifecycle.lifecycleScope
 import com.example.R
+import com.example.bridge.SecureTokenStore
 import com.example.ui.theme.DaraeiTheme
 import com.example.widget.cache.WidgetSelectionStore
+import com.example.widget.model.CurrencyUnit
 import com.example.widget.model.WatchlistItem
 import com.example.widget.model.WidgetThemeStyle
 import com.example.widget.repository.DaraeiWidgetRepository
@@ -72,10 +57,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Configuration screen shown automatically when adding or reconfiguring the Custom Multi-Asset
- * widget ("ارزهای دلخواه"): lets users pick widget theme (Light / Dark / Liquid Glass / System)
- * and select any subset of the 370+ live market assets from `/api/prices`, prefetching their real
- * icons and updating the widget immediately upon closing.
+ * Configuration screen for the Custom Multi-Asset widget ("ارزهای دلخواه"): displays a live
+ * interactive list preview reacting to theme and selection changes, category filters, and live prices.
  */
 class CustomWatchlistWidgetConfigActivity : ComponentActivity() {
 
@@ -98,6 +81,7 @@ class CustomWatchlistWidgetConfigActivity : ComponentActivity() {
 
         val repository = DaraeiWidgetRepository(this)
         val selectionStore = WidgetSelectionStore(this)
+        val currencyUnit = SecureTokenStore(this).getCurrencyUnit()
         val previouslySelected = selectionStore.getCustomAssetIds(appWidgetId)
         val initialTheme = selectionStore.getWidgetTheme(appWidgetId)
 
@@ -118,6 +102,7 @@ class CustomWatchlistWidgetConfigActivity : ComponentActivity() {
 
                     CustomWatchlistPickerScreen(
                         assets = assets,
+                        currencyUnit = currencyUnit,
                         isLoading = isLoading,
                         isSaving = isSaving,
                         initialSelectedIds = previouslySelected,
@@ -175,6 +160,7 @@ class CustomWatchlistWidgetConfigActivity : ComponentActivity() {
 @Composable
 private fun CustomWatchlistPickerScreen(
     assets: List<WatchlistItem>,
+    currencyUnit: CurrencyUnit,
     isLoading: Boolean,
     isSaving: Boolean,
     initialSelectedIds: List<String>,
@@ -183,81 +169,92 @@ private fun CustomWatchlistPickerScreen(
     onCancel: () -> Unit,
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf(AssetCategoryFilter.ALL) }
     var selectedTheme by remember { mutableStateOf(initialTheme) }
     var selectedIds by remember { mutableStateOf(initialSelectedIds.toSet()) }
 
-    val filtered = remember(assets, searchQuery) {
+    val selectedPreviewItems = remember(assets, selectedIds) {
+        assets.filter { it.id in selectedIds }
+    }
+
+    val filtered = remember(assets, searchQuery, selectedFilter) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) {
-            assets
-        } else {
-            assets.filter {
-                it.name.contains(q, ignoreCase = true) ||
-                    it.symbol.contains(q, ignoreCase = true) ||
-                    it.id.contains(q, ignoreCase = true)
-            }
+        assets.filter { item ->
+            item.matchesCategory(selectedFilter) && (
+                q.isEmpty() ||
+                    item.name.contains(q, ignoreCase = true) ||
+                    item.symbol.contains(q, ignoreCase = true) ||
+                    item.id.contains(q, ignoreCase = true)
+                )
         }
     }
 
-    Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp),
+    WidgetConfigScaffold(
+        title = stringResource(R.string.config_custom_title),
+        subtitle = stringResource(R.string.widget_custom_watchlist_desc),
+        trailingBadge = if (selectedIds.isNotEmpty()) {
+            stringResource(R.string.config_selected_count, selectedIds.size)
+        } else {
+            null
+        },
+        isSaving = isSaving,
+        confirmEnabled = assets.isEmpty() || selectedIds.isNotEmpty(),
+        confirmTag = "custom_config_confirm",
+        cancelTag = "custom_config_cancel",
+        onConfirm = {
+            val ordered = assets.map { it.id }.filter { it in selectedIds }
+            onConfirm(ordered, selectedTheme)
+        },
+        onCancel = onCancel,
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = stringResource(R.string.config_custom_title),
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
+            item(key = "preview_stage") {
+                WidgetPreviewStage {
+                    LiveListWidgetPreview(
+                        title = stringResource(R.string.widget_custom_watchlist_label),
+                        items = selectedPreviewItems,
+                        currencyUnit = currencyUnit,
+                        themeStyle = selectedTheme,
+                    )
+                }
+            }
 
-            if (assets.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.config_selected_count, selectedIds.size),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
+            item(key = "theme_selector") {
+                Spacer(modifier = Modifier.height(2.dp))
+                WidgetThemeSelector(
+                    selectedStyle = selectedTheme,
+                    onSelectStyle = { selectedTheme = it },
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            WidgetThemeSelector(
-                selectedStyle = selectedTheme,
-                onSelectStyle = { selectedTheme = it },
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-
             if (isLoading && assets.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator()
+                item(key = "loading_state") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator()
+                    }
                 }
             } else if (assets.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
+                item(key = "empty_state") {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp, horizontal = 12.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.config_no_assets_title),
                             style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         )
                         Text(
@@ -269,113 +266,48 @@ private fun CustomWatchlistPickerScreen(
                     }
                 }
             } else {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("custom_config_search"),
-                    placeholder = { Text(stringResource(R.string.config_search_hint)) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                ) {
-                    items(filtered, key = { it.id }) { item ->
-                        val isSelected = item.id in selectedIds
-                        val toggle = {
-                            selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
-                        }
-                        Card(
-                            shape = RoundedCornerShape(14.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = toggle),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = isSelected,
-                                    onCheckedChange = { toggle() },
+                item(key = "search_and_filters") {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.config_select_assets_section),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (selectedIds.isNotEmpty()) {
+                            TextButton(onClick = { selectedIds = emptySet() }) {
+                                Text(
+                                    text = stringResource(R.string.config_clear_selection),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
                                 )
-                                AssetPickerIcon(
-                                    item = item,
-                                    modifier = Modifier.size(30.dp),
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                    if (item.symbol.isNotBlank()) {
-                                        Text(
-                                            text = item.symbol,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
+                    WidgetAssetSearchAndFilters(
+                        searchQuery = searchQuery,
+                        onSearchChange = { searchQuery = it },
+                        selectedFilter = selectedFilter,
+                        onSelectFilter = { selectedFilter = it },
+                        searchTag = "custom_config_search",
+                    )
                 }
-            }
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onCancel,
-                    enabled = !isSaving,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .testTag("custom_config_cancel"),
-                ) {
-                    Text(text = stringResource(R.string.config_cancel_button))
-                }
-                Button(
-                    onClick = {
-                        val ordered = assets.map { it.id }.filter { it in selectedIds }
-                        onConfirm(ordered, selectedTheme)
-                    },
-                    enabled = !isSaving && (assets.isEmpty() || selectedIds.isNotEmpty()),
-                    modifier = Modifier
-                        .weight(1.5f)
-                        .height(50.dp)
-                        .testTag("custom_config_confirm"),
-                ) {
-                    if (isSaving) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    } else {
-                        Text(text = stringResource(R.string.config_confirm_button))
-                    }
+                items(filtered, key = { it.id }) { item ->
+                    val isSelected = item.id in selectedIds
+                    WidgetAssetRowCard(
+                        item = item,
+                        currencyUnit = currencyUnit,
+                        selected = isSelected,
+                        onClick = {
+                            selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                        },
+                    )
                 }
             }
         }

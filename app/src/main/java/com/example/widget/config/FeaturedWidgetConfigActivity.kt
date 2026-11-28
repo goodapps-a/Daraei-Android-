@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,7 +33,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * Configuration window shown when adding or reconfiguring the Featured Assets widget ("ارزهای منتخب")
- * so the user can choose Light, Dark, Liquid Glass, or System theme style.
+ * featuring a live interactive preview and Light, Dark, Liquid Glass, or System theme picker.
  */
 class FeaturedWidgetConfigActivity : ComponentActivity() {
 
@@ -53,23 +54,50 @@ class FeaturedWidgetConfigActivity : ComponentActivity() {
             return
         }
 
+        val repository = DaraeiWidgetRepository(this)
         val selectionStore = WidgetSelectionStore(this)
+        val initialState = repository.readWatchlistUiState(appWidgetId)
         val initialTheme = selectionStore.getWidgetTheme(appWidgetId)
 
         setContent {
             DaraeiTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     var selectedTheme by remember { mutableStateOf(initialTheme) }
+                    var previewItems by remember { mutableStateOf(initialState.snapshot.items) }
+                    var isSaving by remember { mutableStateOf(false) }
+
+                    LaunchedEffect(Unit) {
+                        if (previewItems.isEmpty()) {
+                            val loaded = withContext(Dispatchers.IO) {
+                                runCatching { repository.loadAssetsForPicker() }.getOrDefault(emptyList())
+                            }
+                            if (loaded.isNotEmpty()) {
+                                previewItems = repository.readWatchlistUiState(appWidgetId).snapshot.items
+                            }
+                        }
+                    }
+
                     WidgetThemeOnlyConfigScreen(
                         title = stringResource(R.string.config_featured_title),
                         subtitle = stringResource(R.string.widget_featured_desc),
                         selectedStyle = selectedTheme,
                         onSelectStyle = { selectedTheme = it },
+                        isSaving = isSaving,
                         onConfirm = {
+                            if (isSaving) return@WidgetThemeOnlyConfigScreen
+                            isSaving = true
                             selectionStore.saveWidgetTheme(appWidgetId, selectedTheme)
                             finishWithSuccess(selectedTheme)
                         },
                         onCancel = { finish() },
+                        previewContent = {
+                            LiveListWidgetPreview(
+                                title = stringResource(R.string.widget_featured_label),
+                                items = previewItems,
+                                currencyUnit = initialState.currencyUnit,
+                                themeStyle = selectedTheme,
+                            )
+                        },
                     )
                 }
             }

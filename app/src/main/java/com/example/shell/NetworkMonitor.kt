@@ -12,6 +12,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Observes real device network connectivity using Android's [ConnectivityManager].
+ *
+ * Uses [NetworkCapabilities.NET_CAPABILITY_INTERNET] combined with an active transport
+ * (Wi-Fi, Cellular, Ethernet, or VPN) rather than requiring [NetworkCapabilities.NET_CAPABILITY_VALIDATED],
+ * because captive-portal probes frequently fail or time out behind VPNs and regional networks even
+ * while full internet connectivity to Daraei servers is working normally.
  */
 class NetworkMonitor(context: Context) {
 
@@ -21,8 +26,17 @@ class NetworkMonitor(context: Context) {
     fun isCurrentlyOnline(): Boolean {
         val network = connectivityManager.activeNetwork ?: return false
         val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return hasUsableInternet(capabilities)
+    }
+
+    private fun hasUsableInternet(capabilities: NetworkCapabilities): Boolean {
+        if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return false
+        }
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     val isOnline: Flow<Boolean> = callbackFlow {
@@ -41,10 +55,7 @@ class NetworkMonitor(context: Context) {
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                val hasInternet =
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                trySend(hasInternet)
+                trySend(hasUsableInternet(networkCapabilities))
             }
         }
 

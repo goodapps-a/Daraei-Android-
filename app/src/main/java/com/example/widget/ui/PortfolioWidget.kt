@@ -153,7 +153,6 @@ class PortfolioWidget : GlanceAppWidget() {
 
             val heroBmp = WidgetBitmapRenderer.renderPortfolioHeroHeader(
                 context = context,
-                headerLabel = context.getString(R.string.widget_portfolio_header),
                 totalValueNumber = totalValueNumber,
                 unitShort = unitShort,
                 pnlPercentText = totalPnlPercentText,
@@ -168,7 +167,7 @@ class PortfolioWidget : GlanceAppWidget() {
             Row(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .height(54.dp),
+                    .height(64.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Image(
@@ -177,7 +176,7 @@ class PortfolioWidget : GlanceAppWidget() {
                     contentScale = ContentScale.Fit,
                     modifier = GlanceModifier
                         .defaultWeight()
-                        .height(54.dp)
+                        .height(64.dp)
                         .clickable(openPortfolioAction),
                 )
 
@@ -185,16 +184,15 @@ class PortfolioWidget : GlanceAppWidget() {
 
                 Box(
                     modifier = GlanceModifier
-                        .size(28.dp)
-                        .background(palette.rowBgColor)
-                        .cornerRadius(14.dp)
+                        .size(32.dp)
+                        .background(ImageProvider(palette.refreshButtonBgDrawable))
                         .clickable(actionRunCallback<RefreshWidgetsAction>()),
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
-                        provider = ImageProvider(R.drawable.ic_widget_refresh),
+                        provider = ImageProvider(palette.refreshIconDrawable),
                         contentDescription = context.getString(R.string.cd_refresh_button),
-                        modifier = GlanceModifier.size(15.dp),
+                        modifier = GlanceModifier.size(17.dp),
                     )
                 }
             }
@@ -225,7 +223,7 @@ class PortfolioWidget : GlanceAppWidget() {
                     Box(
                         modifier = GlanceModifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .height(58.dp)
                             .clickable(openPortfolioAction),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -264,16 +262,15 @@ class PortfolioWidget : GlanceAppWidget() {
         ) {
             Box(
                 modifier = GlanceModifier
-                    .size(30.dp)
-                    .background(palette.rowBgColor)
-                    .cornerRadius(15.dp)
+                    .size(32.dp)
+                    .background(ImageProvider(palette.refreshButtonBgDrawable))
                     .clickable(actionRunCallback<RefreshWidgetsAction>()),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    provider = ImageProvider(R.drawable.ic_widget_refresh),
+                    provider = ImageProvider(palette.refreshIconDrawable),
                     contentDescription = context.getString(R.string.cd_refresh_button),
-                    modifier = GlanceModifier.size(16.dp),
+                    modifier = GlanceModifier.size(17.dp),
                 )
             }
 

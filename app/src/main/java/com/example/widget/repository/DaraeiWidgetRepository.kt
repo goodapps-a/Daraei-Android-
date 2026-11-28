@@ -177,7 +177,7 @@ class DaraeiWidgetRepository(
                 .ifEmpty { cached.items.filter { it.isFeatured } }
                 .ifEmpty { cached.items.take(9) }
         }
-        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        val offline = !networkMonitor.isCurrentlyOnline()
         return WatchlistWidgetUiState(
             snapshot = cached.copy(items = orderedFeatured, isOffline = offline),
             currencyUnit = tokenStore.getCurrencyUnit(),
@@ -201,7 +201,7 @@ class DaraeiWidgetRepository(
         } else {
             null
         }
-        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        val offline = !networkMonitor.isCurrentlyOnline()
         return SingleAssetWidgetUiState(
             selectedAsset = matched,
             hasConfiguredSelection = selectedId != null,
@@ -224,7 +224,7 @@ class DaraeiWidgetRepository(
             val key = id.trim().lowercase()
             itemMap[key] ?: cached.items.firstOrNull { it.symbol.equals(key, ignoreCase = true) }
         }
-        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        val offline = !networkMonitor.isCurrentlyOnline()
         return CustomWatchlistWidgetUiState(
             selectedItems = matched,
             hasConfiguredSelection = selectedIds.isNotEmpty(),
@@ -250,7 +250,7 @@ class DaraeiWidgetRepository(
                 themeStyle = themeStyle,
             )
         }
-        val offline = !networkMonitor.isCurrentlyOnline() || cached.isOffline
+        val offline = !networkMonitor.isCurrentlyOnline()
         return PortfolioWidgetUiState(
             isLoggedIn = true,
             summary = PortfolioCalculator.calculatePortfolio(cached.holdings),
@@ -299,6 +299,8 @@ class DaraeiWidgetRepository(
                         isOffline = false,
                     ),
                 )
+            } else if (networkMonitor.isCurrentlyOnline()) {
+                cacheStore.markWatchlistOffline(false)
             }
 
             if (parsed.hasHoldingsField) {
@@ -390,12 +392,16 @@ class DaraeiWidgetRepository(
                 }
                 is UserDataFetchResult.HttpError -> {
                     transientErrorReason = "user_http_${userRes.code}"
-                    cacheStore.markPortfolioOffline(true)
+                    if (!networkMonitor.isCurrentlyOnline()) {
+                        cacheStore.markPortfolioOffline(true)
+                    }
                     null
                 }
                 UserDataFetchResult.NetworkError -> {
                     transientErrorReason = "user_network"
-                    cacheStore.markPortfolioOffline(true)
+                    if (!networkMonitor.isCurrentlyOnline()) {
+                        cacheStore.markPortfolioOffline(true)
+                    }
                     null
                 }
             }
@@ -419,12 +425,16 @@ class DaraeiWidgetRepository(
             is PricesFetchResult.Success -> pricesRes.items
             is PricesFetchResult.HttpError -> {
                 transientErrorReason = "prices_http_${pricesRes.code}"
-                cacheStore.markWatchlistOffline(true)
+                if (!networkMonitor.isCurrentlyOnline()) {
+                    cacheStore.markWatchlistOffline(true)
+                }
                 null
             }
             PricesFetchResult.NetworkError -> {
                 transientErrorReason = "prices_network"
-                cacheStore.markWatchlistOffline(true)
+                if (!networkMonitor.isCurrentlyOnline()) {
+                    cacheStore.markWatchlistOffline(true)
+                }
                 null
             }
         }

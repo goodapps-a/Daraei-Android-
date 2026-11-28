@@ -262,4 +262,91 @@ class ProductionHardeningTest {
             WidgetIconCache.memoryCacheSizeKb() <= WidgetIconCache.memoryCacheMaxKb(),
         )
     }
+
+    @Test
+    fun tetherAndCryptoIcons_preserveTransparencyWithoutBackdropCircle() {
+        val usdt = WidgetIconCache.resolveSiteIconBitmap(
+            context = context,
+            id = "usdt",
+            symbol = "USDT",
+            name = "تتر",
+            category = "crypto",
+            sizePx = 96,
+        )
+        assertEquals(96, usdt.width)
+        assertEquals(96, usdt.height)
+        // Outer corners of Tether shield must be fully transparent (zero backdrop circle)
+        assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(0, 0)))
+        assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(95, 0)))
+        assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(0, 95)))
+        assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(95, 95)))
+
+        // prepareCryptoBitmap must strip opaque white matte on outer corners while keeping inner white symbols
+        val whiteMatte = android.graphics.Bitmap.createBitmap(24, 24, android.graphics.Bitmap.Config.ARGB_8888)
+        whiteMatte.eraseColor(android.graphics.Color.WHITE)
+        for (y in 4..19) {
+            for (x in 4..19) {
+                whiteMatte.setPixel(x, y, 0xFF009393.toInt())
+            }
+        }
+        // Interior white symbol pixel inside the teal shape
+        whiteMatte.setPixel(12, 12, android.graphics.Color.WHITE)
+
+        val stripped = WidgetIconCache.stripOpaqueWhiteMatteIfNeeded(whiteMatte)
+        assertEquals(0, android.graphics.Color.alpha(stripped.getPixel(0, 0)))
+        assertEquals(0, android.graphics.Color.alpha(stripped.getPixel(23, 23)))
+        assertEquals(0xFF009393.toInt(), stripped.getPixel(6, 6))
+        assertEquals(android.graphics.Color.WHITE, stripped.getPixel(12, 12))
+
+        val exactSized = WidgetIconCache.prepareCryptoBitmap(whiteMatte, 24)
+        assertEquals(0, android.graphics.Color.alpha(exactSized.getPixel(0, 0)))
+        assertEquals(255, android.graphics.Color.alpha(exactSized.getPixel(12, 12)))
+
+        val scaled = WidgetIconCache.prepareCryptoBitmap(whiteMatte, 48)
+        assertEquals(48, scaled.width)
+        assertEquals(48, scaled.height)
+    }
+
+    @Test
+    fun widgetThemePalettes_useDarkModeEmblemAndRefreshIcons() {
+        val light = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.LIGHT)
+        val dark = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK)
+
+        assertFalse(light.isDark)
+        assertTrue(dark.isDark)
+        assertEquals(R.drawable.ic_daraei_mark_light, light.appLogoDrawable)
+        assertEquals(R.drawable.ic_daraei_mark_dark, dark.appLogoDrawable)
+        assertEquals(R.drawable.ic_widget_refresh_light, light.refreshIconDrawable)
+        assertEquals(R.drawable.ic_widget_refresh_dark, dark.refreshIconDrawable)
+        assertEquals(R.drawable.bg_widget_refresh_light, light.refreshButtonBgDrawable)
+        assertEquals(R.drawable.bg_widget_refresh_dark, dark.refreshButtonBgDrawable)
+    }
+
+    @Test
+    fun networkMonitor_treatsVpnOrCellularWithoutValidatedCapabilityAsOnlineAndClearsStaleOfflineFlag() {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+        val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+        val shadowCaps = org.robolectric.Shadows.shadowOf(caps)
+        shadowCaps.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        shadowCaps.addTransportType(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        shadowCm.setNetworkCapabilities(cm.activeNetwork, caps)
+
+        val monitor = com.example.shell.NetworkMonitor(context)
+        assertTrue(monitor.isCurrentlyOnline())
+
+        // Even if a stale cache snapshot had isOffline=true from an earlier background glitch,
+        // reading UI state while online must NOT display the spurious offline badge.
+        val cacheStore = WidgetCacheStore(context)
+        cacheStore.saveWatchlist(
+            WatchlistSnapshot(
+                items = listOf(WatchlistItem("usd", "دلار آمریکا", "USD", 293045.0, -0.1, isFeatured = true)),
+                lastUpdatedEpochMillis = 1_700_000_000_000L,
+                isOffline = true,
+            ),
+        )
+        val repo = DaraeiWidgetRepository(context)
+        val uiState = repo.readWatchlistUiState(appWidgetId = 77)
+        assertFalse(uiState.snapshot.isOffline)
+    }
 }

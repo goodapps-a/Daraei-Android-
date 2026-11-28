@@ -122,7 +122,7 @@ internal fun AssetListWidgetCard(
             .applyCardBackground(palette)
             .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
-        // Header row: interactive Refresh button + Vazirmatn title/time + Daraei Man emblem
+        // Header row: interactive Refresh button + Vazirmatn title/time + theme-aware Daraei emblem
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -131,16 +131,15 @@ internal fun AssetListWidgetCard(
         ) {
             Box(
                 modifier = GlanceModifier
-                    .size(30.dp)
-                    .background(palette.rowBgColor)
-                    .cornerRadius(15.dp)
+                    .size(32.dp)
+                    .background(ImageProvider(palette.refreshButtonBgDrawable))
                     .clickable(actionRunCallback<RefreshWidgetsAction>()),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    provider = ImageProvider(R.drawable.ic_widget_refresh),
+                    provider = ImageProvider(palette.refreshIconDrawable),
                     contentDescription = context.getString(R.string.cd_refresh_button),
-                    modifier = GlanceModifier.size(16.dp),
+                    modifier = GlanceModifier.size(17.dp),
                 )
             }
 
@@ -159,10 +158,10 @@ internal fun AssetListWidgetCard(
             Spacer(modifier = GlanceModifier.width(6.dp))
 
             Image(
-                provider = ImageProvider(R.drawable.ic_daraei_pwa_mark),
+                provider = ImageProvider(palette.appLogoDrawable),
                 contentDescription = context.getString(R.string.daraei_logo_desc),
                 modifier = GlanceModifier
-                    .size(26.dp)
+                    .size(28.dp)
                     .clickable(openAction),
             )
         }

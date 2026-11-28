@@ -56,7 +56,12 @@ internal object WidgetUpdateDispatcher {
 
 internal data class WidgetPalette(
     val themeStyle: WidgetThemeStyle,
+    val isDark: Boolean,
+    val isGlass: Boolean,
     @DrawableRes val cardBgDrawable: Int,
+    @DrawableRes val appLogoDrawable: Int,
+    @DrawableRes val refreshIconDrawable: Int,
+    @DrawableRes val refreshButtonBgDrawable: Int,
     val rowBgColor: ColorProvider,
     @DrawableRes val rowBgDrawable: Int?,
     val divider: ColorProvider,
@@ -93,7 +98,12 @@ internal object WidgetThemePalettes {
         return when (effectiveStyle) {
             WidgetThemeStyle.LIGHT -> WidgetPalette(
                 themeStyle = style,
+                isDark = false,
+                isGlass = false,
                 cardBgDrawable = R.drawable.bg_widget_light_card,
+                appLogoDrawable = R.drawable.ic_daraei_mark_light,
+                refreshIconDrawable = R.drawable.ic_widget_refresh_light,
+                refreshButtonBgDrawable = R.drawable.bg_widget_refresh_light,
                 rowBgColor = ColorProvider(Color(0xFFF1F5F9)),
                 rowBgDrawable = null,
                 divider = ColorProvider(Color(0xFFE2E8F0)),
@@ -112,12 +122,17 @@ internal object WidgetThemePalettes {
 
             WidgetThemeStyle.DARK -> WidgetPalette(
                 themeStyle = style,
+                isDark = true,
+                isGlass = false,
                 cardBgDrawable = if (isSingleCard) {
                     R.drawable.bg_widget_dark_single_card
                 } else {
                     R.drawable.bg_widget_dark_card
                 },
-                rowBgColor = ColorProvider(Color(0xFF1F232B)),
+                appLogoDrawable = R.drawable.ic_daraei_mark_dark,
+                refreshIconDrawable = R.drawable.ic_widget_refresh_dark,
+                refreshButtonBgDrawable = R.drawable.bg_widget_refresh_dark,
+                rowBgColor = ColorProvider(Color(0xFF232833)),
                 rowBgDrawable = null,
                 divider = ColorProvider(Color(0xFF2A2E37)),
                 dividerArgb = 0xFF2A2E37.toInt(),
@@ -134,24 +149,33 @@ internal object WidgetThemePalettes {
             )
 
             WidgetThemeStyle.LIQUID_GLASS -> {
-                val darkWallpaper = isSystemDark(context)
+                val darkGlass = isSystemDark(context)
                 WidgetPalette(
                     themeStyle = style,
+                    isDark = darkGlass,
+                    isGlass = true,
                     cardBgDrawable = R.drawable.bg_widget_liquid_glass,
-                    rowBgColor = ColorProvider(if (darkWallpaper) Color(0x66243045) else Color(0x80FFFFFF)),
+                    appLogoDrawable = if (darkGlass) R.drawable.ic_daraei_mark_dark else R.drawable.ic_daraei_mark_light,
+                    refreshIconDrawable = if (darkGlass) R.drawable.ic_widget_refresh_dark else R.drawable.ic_widget_refresh_light,
+                    refreshButtonBgDrawable = if (darkGlass) {
+                        R.drawable.bg_widget_refresh_glass_dark
+                    } else {
+                        R.drawable.bg_widget_refresh_glass_light
+                    },
+                    rowBgColor = ColorProvider(if (darkGlass) Color(0x29FFFFFF) else Color(0x66FFFFFF)),
                     rowBgDrawable = R.drawable.bg_widget_liquid_glass_row,
-                    divider = ColorProvider(if (darkWallpaper) Color(0x45FFFFFF) else Color(0x330F172A)),
-                    dividerArgb = if (darkWallpaper) 0x45FFFFFF else 0x330F172A,
-                    textPrimaryArgb = if (darkWallpaper) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt(),
-                    textSecondaryArgb = if (darkWallpaper) 0xFFCBD5E1.toInt() else 0xFF475569.toInt(),
-                    positiveGreenArgb = if (darkWallpaper) 0xFF4ADE80.toInt() else 0xFF047857.toInt(),
-                    negativeRedArgb = if (darkWallpaper) 0xFFFB7185.toInt() else 0xFFDC2626.toInt(),
-                    pillPositiveFillArgb = 0x3310B981,
-                    pillPositiveStrokeArgb = 0x6610B981,
-                    pillNegativeFillArgb = 0x33F43F5E,
-                    pillNegativeStrokeArgb = 0x66F43F5E,
-                    offlineBadgeBgArgb = 0xCCFEF3C7.toInt(),
-                    offlineBadgeTextArgb = 0xFF92400E.toInt(),
+                    divider = ColorProvider(if (darkGlass) Color(0x2BFFFFFF) else Color(0x260F172A)),
+                    dividerArgb = if (darkGlass) 0x2BFFFFFF else 0x260F172A,
+                    textPrimaryArgb = if (darkGlass) 0xFFFFFFFF.toInt() else 0xFF0B1220.toInt(),
+                    textSecondaryArgb = if (darkGlass) 0xFFCBD5E1.toInt() else 0xFF334155.toInt(),
+                    positiveGreenArgb = if (darkGlass) 0xFF4ADE80.toInt() else 0xFF047857.toInt(),
+                    negativeRedArgb = if (darkGlass) 0xFFFB7185.toInt() else 0xFFBE123C.toInt(),
+                    pillPositiveFillArgb = if (darkGlass) 0x3310B981 else 0x2910B981,
+                    pillPositiveStrokeArgb = if (darkGlass) 0x664ADE80 else 0x59059669,
+                    pillNegativeFillArgb = if (darkGlass) 0x33F43F5E else 0x29EF4444,
+                    pillNegativeStrokeArgb = if (darkGlass) 0x66FB7185 else 0x59DC2626,
+                    offlineBadgeBgArgb = if (darkGlass) 0xCC451A03.toInt() else 0xD9FEF3C7.toInt(),
+                    offlineBadgeTextArgb = if (darkGlass) 0xFFFBBF24.toInt() else 0xFF92400E.toInt(),
                 )
             }
 

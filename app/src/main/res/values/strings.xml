@@ -53,20 +53,34 @@
     <string name="unit_rial_short">R</string>
 
     <!-- Widget Theme Picker -->
-    <string name="widget_theme_section_title">ظاهر ویجت را انتخاب کنید</string>
+    <string name="widget_theme_section_title">استایل ویجت</string>
     <string name="widget_theme_system">هماهنگ با گوشی</string>
     <string name="widget_theme_light">لایت مود (روشن)</string>
     <string name="widget_theme_dark">دارک مود (تیره)</string>
     <string name="widget_theme_glass">شیشه‌ای (Liquid Glass)</string>
+    <string name="widget_theme_system_short">خودکار</string>
+    <string name="widget_theme_light_short">روشن</string>
+    <string name="widget_theme_dark_short">تیره</string>
+    <string name="widget_theme_glass_short">شیشه‌ای</string>
 
     <!-- Widget Config Screens -->
-    <string name="config_featured_title">تنظیم ظاهر ارزهای منتخب</string>
-    <string name="config_portfolio_title">تنظیم ظاهر سبد Daraei Man</string>
+    <string name="config_featured_title">تنظیم ویجت ارزهای منتخب</string>
+    <string name="config_portfolio_title">تنظیم ویجت سبد دارایی</string>
     <string name="config_single_title">تنظیم ویجت تک ارز</string>
     <string name="config_custom_title">تنظیم ویجت ارزهای دلخواه</string>
-    <string name="config_search_hint">جستجوی نام یا نماد ارز…</string>
+    <string name="config_live_preview_badge">پیش‌نمایش زنده</string>
+    <string name="config_select_asset_section">انتخاب دارایی</string>
+    <string name="config_select_assets_section">انتخاب دارایی‌ها</string>
+    <string name="config_search_hint">جستجوی نام یا نماد…</string>
+    <string name="config_filter_all">همه</string>
+    <string name="config_filter_currency">ارزها</string>
+    <string name="config_filter_gold">طلا و سکه</string>
+    <string name="config_filter_crypto">رمزارزها</string>
+    <string name="config_clear_selection">پاک کردن</string>
+    <string name="config_cd_close">بستن</string>
+    <string name="config_cd_clear_search">پاک کردن جستجو</string>
     <string name="config_confirm_button">ذخیره و افزودن ویجت</string>
-    <string name="config_selected_count">%1$d ارز انتخاب شده</string>
+    <string name="config_selected_count">%1$d انتخاب شده</string>
     <string name="config_no_assets_title">لیست ارزها در دسترس نیست</string>
     <string name="config_no_assets_subtitle">اتصال اینترنت برای دریافت لیست ارزها برقرار نیست. می‌توانید ظاهر ویجت را ذخیره کنید تا به محض اتصال اینترنت، قیمت‌ها نمایش داده شوند.</string>
     <string name="config_add_anyway_button">ذخیره و افزودن ویجت</string>

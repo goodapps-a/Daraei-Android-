@@ -22,6 +22,7 @@ import com.example.R
 import com.example.ui.theme.DaraeiTheme
 import com.example.widget.cache.WidgetSelectionStore
 import com.example.widget.model.WidgetThemeStyle
+import com.example.widget.repository.DaraeiWidgetRepository
 import com.example.widget.ui.PortfolioWidget
 import com.example.widget.ui.WidgetStateKeys
 import com.example.widget.worker.DaraeiWidgetSyncWorker
@@ -29,7 +30,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Configuration window shown when adding or reconfiguring the Portfolio widget ("سبد دارایی من")
- * so the user can choose Light, Dark, Liquid Glass, or System theme style.
+ * featuring a live interactive preview and Light, Dark, Liquid Glass, or System theme picker.
  */
 class PortfolioWidgetConfigActivity : ComponentActivity() {
 
@@ -50,23 +51,41 @@ class PortfolioWidgetConfigActivity : ComponentActivity() {
             return
         }
 
+        val repository = DaraeiWidgetRepository(this)
         val selectionStore = WidgetSelectionStore(this)
+        val portfolioState = repository.readPortfolioUiState(appWidgetId)
         val initialTheme = selectionStore.getWidgetTheme(appWidgetId)
 
         setContent {
             DaraeiTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     var selectedTheme by remember { mutableStateOf(initialTheme) }
+                    var isSaving by remember { mutableStateOf(false) }
+
                     WidgetThemeOnlyConfigScreen(
                         title = stringResource(R.string.config_portfolio_title),
                         subtitle = stringResource(R.string.widget_portfolio_desc),
                         selectedStyle = selectedTheme,
                         onSelectStyle = { selectedTheme = it },
+                        isSaving = isSaving,
                         onConfirm = {
+                            if (isSaving) return@WidgetThemeOnlyConfigScreen
+                            isSaving = true
                             selectionStore.saveWidgetTheme(appWidgetId, selectedTheme)
                             finishWithSuccess(selectedTheme)
                         },
                         onCancel = { finish() },
+                        previewContent = {
+                            LivePortfolioWidgetPreview(
+                                totalValue = portfolioState.summary.totalCurrentValue,
+                                totalPnlPercent = portfolioState.summary.totalProfitLossPercent,
+                                totalPnlAmount = portfolioState.summary.totalProfitLossAmount,
+                                holdings = portfolioState.summary.holdings,
+                                currencyUnit = portfolioState.currencyUnit,
+                                privacyMode = portfolioState.privacyMode,
+                                themeStyle = selectedTheme,
+                            )
+                        },
                     )
                 }
             }

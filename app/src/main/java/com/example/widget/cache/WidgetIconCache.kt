@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit
  */
 object WidgetIconCache {
 
-    private const val ICON_DIR_NAME = "widget_icons"
+    private const val ICON_DIR_NAME = "widget_icons_v2"
     private const val MAP_FILE_NAME = "crypto_icons_map.json"
     private const val MAP_TTL_MS = 24L * 60L * 60L * 1000L
     private const val ICON_SIZE_PX = 108
@@ -213,7 +213,18 @@ object WidgetIconCache {
             }
         }
 
-        // 3. Crypto icon — bundled repo PNG or cached live PNG
+        // 2b. Tether (USDT): exact borderless teal shield SVG with transparent background (no circle behind it, matching site)
+        if (cleanId == "usdt" || cleanSym == "usdt") {
+            val usdtKey = "crypto_usdt_svg_$sizePx"
+            renderedSiteIconCache.get(usdtKey)?.let { if (!it.isRecycled) return it }
+            val rendered = renderSvgStringToBitmap(buildExactTetherSvg(), sizePx)
+            if (rendered != null) {
+                renderedSiteIconCache.put(usdtKey, rendered)
+                return rendered
+            }
+        }
+
+        // 3. Crypto icon — bundled repo PNG or cached live PNG (natural shape, NO forced circle backdrop)
         getCachedBitmap(context, cleanId, cleanSym, name)?.let { cached ->
             if (cached.width == sizePx && cached.height == sizePx) return cached
             return Bitmap.createScaledBitmap(cached, sizePx, sizePx, true)
@@ -252,10 +263,10 @@ object WidgetIconCache {
                 }
             }.getOrNull()
             if (bundled != null) {
-                val circular = toCircularBitmap(bundled, ICON_SIZE_PX)
-                if (circular !== bundled) bundled.recycle()
-                memoryCache.put(key, circular)
-                return circular
+                val clean = prepareCryptoBitmap(bundled, ICON_SIZE_PX)
+                if (clean !== bundled) bundled.recycle()
+                memoryCache.put(key, clean)
+                return clean
             }
 
             // Check on-disk cache downloaded from live Worker
@@ -452,19 +463,19 @@ object WidgetIconCache {
         }.getOrNull() ?: return null
 
         val source = decodeImageOrSvg(bytes, ICON_SIZE_PX) ?: return null
-        val circular = toCircularBitmap(source, ICON_SIZE_PX)
-        if (circular !== source) {
+        val prepared = prepareCryptoBitmap(source, ICON_SIZE_PX)
+        if (prepared !== source) {
             source.recycle()
         }
 
         val outFile = File(iconDir(context), "$key.png")
         runCatching {
             FileOutputStream(outFile).use { fos ->
-                circular.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                prepared.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
         }
-        memoryCache.put(key, circular)
-        return circular
+        memoryCache.put(key, prepared)
+        return prepared
     }
 
     private fun decodeImageOrSvg(bytes: ByteArray, sizePx: Int): Bitmap? {
@@ -663,6 +674,114 @@ object WidgetIconCache {
         val baseline = radius - (fm.ascent + fm.descent) / 2f
         canvas.drawText(label, radius, baseline, textPaint)
         return output
+    }
+
+    /**
+     * Exact Tether (USDT) diamond shield logo with transparent background and ZERO backdrop circle,
+     * matching how Tether is rendered on the live Daraei website.
+     */
+    private fun buildExactTetherSvg(): String = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+          <path d="M8.6 4.8 C7.3 4.8 6.2 5.5 5.6 6.7 L1.7 14.3 C1.2 15.3 1.4 16.5 2.1 17.3 L16.2 31.8 C17.2 32.8 18.8 32.8 19.8 31.8 L33.9 17.3 C34.6 16.5 34.8 15.3 34.3 14.3 L30.4 6.7 C29.8 5.5 28.7 4.8 27.4 4.8 Z" fill="#009393"/>
+          <path fill-rule="evenodd" clip-rule="evenodd" d="M10.4 9.5 H25.6 V12.8 H19.8 V15.3 C23.6 15.5 26.5 16.5 26.5 17.7 C26.5 19.0 23.6 20.0 19.8 20.2 V26.3 H16.2 V20.2 C12.4 20.0 9.5 19.0 9.5 17.7 C9.5 16.5 12.4 15.5 16.2 15.3 V12.8 H10.4 V9.5 Z M18.0 19.0 C21.9 19.0 24.6 18.3 24.6 17.5 C24.6 16.8 22.3 16.2 19.8 16.0 V18.1 C19.2 18.2 18.6 18.2 18.0 18.2 C17.4 18.2 16.8 18.2 16.2 18.1 V16.0 C13.7 16.2 11.4 16.8 11.4 17.5 C11.4 18.3 14.1 19.0 18.0 19.0 Z" fill="#FFFFFF"/>
+        </svg>
+    """.trimIndent()
+
+    /**
+     * Scales a crypto PNG cleanly onto a transparent square canvas preserving its exact natural
+     * silhouette (no forced circular crop or backdrop circle). If the source PNG has an accidental
+     * opaque white square matte on all 4 corners, removes only the outer corner-connected white
+     * background while keeping interior white symbols untouched.
+     */
+    internal fun prepareCryptoBitmap(source: Bitmap, sizePx: Int): Bitmap {
+        val cleaned = stripOpaqueWhiteMatteIfNeeded(source)
+        if (cleaned.width == sizePx && cleaned.height == sizePx) {
+            return if (cleaned === source) {
+                source.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                cleaned
+            }
+        }
+        val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val srcW = cleaned.width.coerceAtLeast(1).toFloat()
+        val srcH = cleaned.height.coerceAtLeast(1).toFloat()
+        val scale = minOf(sizePx / srcW, sizePx / srcH)
+        val dstW = srcW * scale
+        val dstH = srcH * scale
+        val left = (sizePx - dstW) / 2f
+        val top = (sizePx - dstH) / 2f
+        val srcRect = Rect(0, 0, cleaned.width, cleaned.height)
+        val dstRect = RectF(left, top, left + dstW, top + dstH)
+        canvas.drawBitmap(cleaned, srcRect, dstRect, paint)
+        if (cleaned !== source) {
+            cleaned.recycle()
+        }
+        return output
+    }
+
+    internal fun stripOpaqueWhiteMatteIfNeeded(source: Bitmap): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 4 || h < 4) return source
+
+        fun isOpaqueWhite(px: Int): Boolean {
+            val a = Color.alpha(px)
+            val r = Color.red(px)
+            val g = Color.green(px)
+            val b = Color.blue(px)
+            return a >= 245 && r >= 240 && g >= 240 && b >= 240
+        }
+
+        val c0 = source.getPixel(0, 0)
+        val c1 = source.getPixel(w - 1, 0)
+        val c2 = source.getPixel(0, h - 1)
+        val c3 = source.getPixel(w - 1, h - 1)
+        if (!isOpaqueWhite(c0) || !isOpaqueWhite(c1) || !isOpaqueWhite(c2) || !isOpaqueWhite(c3)) {
+            return source
+        }
+
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        val visited = BooleanArray(w * h)
+        val queue = IntArray(w * h)
+        var head = 0
+        var tail = 0
+
+        fun enqueueIfNearWhite(x: Int, y: Int) {
+            val idx = y * w + x
+            if (visited[idx]) return
+            val px = pixels[idx]
+            val a = Color.alpha(px)
+            val r = Color.red(px)
+            val g = Color.green(px)
+            val b = Color.blue(px)
+            if (a >= 200 && r >= 228 && g >= 228 && b >= 228) {
+                visited[idx] = true
+                queue[tail++] = idx
+            }
+        }
+
+        enqueueIfNearWhite(0, 0)
+        enqueueIfNearWhite(w - 1, 0)
+        enqueueIfNearWhite(0, h - 1)
+        enqueueIfNearWhite(w - 1, h - 1)
+
+        while (head < tail) {
+            val idx = queue[head++]
+            pixels[idx] = Color.TRANSPARENT
+            val x = idx % w
+            val y = idx / w
+            if (x > 0) enqueueIfNearWhite(x - 1, y)
+            if (x + 1 < w) enqueueIfNearWhite(x + 1, y)
+            if (y > 0) enqueueIfNearWhite(x, y - 1)
+            if (y + 1 < h) enqueueIfNearWhite(x, y + 1)
+        }
+
+        val mutable = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        mutable.setPixels(pixels, 0, w, 0, 0, w, h)
+        return mutable
     }
 
     private fun toCircularBitmap(source: Bitmap, sizePx: Int): Bitmap {

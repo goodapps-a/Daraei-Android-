@@ -376,10 +376,26 @@ class DaraeiWidgetApiService(
                 values += price
             }
         }
-        // Downsample smoothly to <= 36 points for clean sparkline rendering
-        if (values.size <= 36) return values
-        val step = (values.size - 1).toDouble() / 35.0
-        return List(36) { idx -> values[(idx * step).toInt().coerceAtMost(values.lastIndex)] }
+        // Downsample smoothly to <= 40 points while preserving exact first, last, and peak shape
+        val targetCount = 40
+        if (values.size <= targetCount) return values
+        val sampled = ArrayList<Double>(targetCount)
+        sampled.add(values.first())
+        val innerCount = targetCount - 2
+        val bucketSize = (values.size - 2).toDouble() / innerCount.toDouble()
+        for (i in 0 until innerCount) {
+            val start = 1 + (i * bucketSize).toInt()
+            val end = (1 + ((i + 1) * bucketSize).toInt()).coerceAtMost(values.size - 1)
+            if (start >= end) {
+                sampled.add(values[start.coerceAtMost(values.lastIndex)])
+            } else {
+                var sum = 0.0
+                for (j in start until end) sum += values[j]
+                sampled.add(sum / (end - start))
+            }
+        }
+        sampled.add(values.last())
+        return sampled
     }
 
     fun parseWatchlistJson(rawJson: String): List<WatchlistItem>? {
