@@ -1,7 +1,5 @@
 package com.example.widget.model
 
-import com.squareup.moshi.JsonClass
-
 enum class CurrencyUnit {
     TOMAN,
     RIAL,
@@ -14,7 +12,6 @@ enum class WidgetThemeStyle {
     LIQUID_GLASS,
 }
 
-@JsonClass(generateAdapter = true)
 data class WatchlistItem(
     val id: String,
     val name: String,
@@ -36,7 +33,6 @@ data class WatchlistItem(
     val sparkline: List<Double> = emptyList(),
 )
 
-@JsonClass(generateAdapter = true)
 data class WatchlistSnapshot(
     val items: List<WatchlistItem> = emptyList(),
     val lastUpdatedEpochMillis: Long = 0L,
@@ -46,7 +42,6 @@ data class WatchlistSnapshot(
 /**
  * Exact raw holding/transaction record structure stored by Daraei in `/api/me/data` and `darayi-v5`.
  */
-@JsonClass(generateAdapter = true)
 data class PortfolioTransactionInput(
     val assetId: String,
     val qty: Double,
@@ -74,7 +69,6 @@ data class DaraeiUserDataPayload(
     val featuredCustomized: Boolean? = null,
 )
 
-@JsonClass(generateAdapter = true)
 data class PortfolioHoldingInput(
     val id: String,
     val name: String,
@@ -105,7 +99,6 @@ data class PortfolioSummary(
     val holdings: List<PortfolioHoldingComputed>,
 )
 
-@JsonClass(generateAdapter = true)
 data class PortfolioSnapshot(
     val holdings: List<PortfolioHoldingInput> = emptyList(),
     val lastUpdatedEpochMillis: Long = 0L,
