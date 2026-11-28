@@ -108,7 +108,7 @@ jobs:
               echo "- **APK Updates:** Consistent signature across CI builds."
             } >> "$GITHUB_STEP_SUMMARY"
           elif [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
+            tr -d '\r\n ' < debug.keystore.base64 | base64 --decode > debug.keystore
             if ! keytool -list -keystore debug.keystore -alias androiddebugkey -storepass android >/dev/null 2>&1; then
               rm -f debug.keystore
               echo "::error::Repository debug.keystore.base64 could not be decoded with alias 'androiddebugkey'."
@@ -159,11 +159,31 @@ jobs:
         if: always()
         run: rm -f debug.keystore
 
+      - name: Verify Debug APK archive & signature integrity
+        run: |
+          set -euo pipefail
+          APK_FILE="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "::error::Built Debug APK not found under app/build/outputs/apk/debug/."
+            exit 1
+          fi
+          python3 -m zipfile -t "$APK_FILE"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
+          fi
+          APK_SHA256="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+          APK_SIZE_BYTES="$(wc -c < "$APK_FILE" | tr -d ' ')"
+          echo "DEBUG_APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
+          echo "DEBUG_APK_SIZE_BYTES=$APK_SIZE_BYTES" >> "$GITHUB_ENV"
+          echo "Verified Debug APK: size=${APK_SIZE_BYTES} bytes, sha256=${APK_SHA256}"
+
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: daraei-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          compression-level: 0
           if-no-files-found: error
 
       - name: Publish Debug APK to GitHub Release
@@ -193,7 +213,7 @@ jobs:
 
           RELEASE_TAG="v${CLEAN_VERSION}-debug"
           RELEASE_TITLE="Daraei Man v${CLEAN_VERSION} (Debug)"
-          RELEASE_NOTES="$(printf 'Automated Debug APK build for **Daraei Man**.\n\n- **Version:** %s (code %s)\n- **Commit:** `%s`\n- **Signing mode:** `%s`\n- **Direct APK file:** `Daraei.apk`' "$CLEAN_VERSION" "$VERSION_CODE" "$GITHUB_SHA" "${DEBUG_SIGNING_MODE:-unknown}")"
+          RELEASE_NOTES="$(printf 'Automated Debug APK build for **Daraei Man**.\n\n- **Version:** %s (code %s)\n- **Commit:** `%s`\n- **Signing mode:** `%s`\n- **Signing Cert SHA-256:** `%s`\n- **APK SHA-256:** `%s`\n- **Direct APK file:** `Daraei.apk`' "$CLEAN_VERSION" "$VERSION_CODE" "$GITHUB_SHA" "${DEBUG_SIGNING_MODE:-unknown}" "${DEBUG_CERT_SHA256:-unknown}" "${DEBUG_APK_SHA256:-unknown}")"
 
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release '$RELEASE_TAG' already exists. Updating metadata and replacing Daraei.apk asset..."
@@ -320,6 +340,7 @@ jobs:
         with:
           name: daraei-release-apk
           path: app/build/outputs/apk/release/*.apk
+          compression-level: 0
           if-no-files-found: error
 
       - name: Upload Signed Release AAB artifact
@@ -327,4 +348,5 @@ jobs:
         with:
           name: daraei-release-aab
           path: app/build/outputs/bundle/release/*.aab
+          compression-level: 0
           if-no-files-found: error
