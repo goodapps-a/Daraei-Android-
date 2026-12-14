@@ -18,6 +18,6 @@ class RefreshWidgetsAction : ActionCallback {
     ) {
         DaraeiWidgetSyncWorker.enqueueImmediateSync(context)
         val repository = DaraeiWidgetRepository(context)
-        repository.syncFromBackend()
+        repository.syncFromBackend(forceIconRefresh = true)
     }
 }

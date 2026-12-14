@@ -268,6 +268,12 @@ class DaraeiWidgetApiService(
             val symbol = obj.optString("symbol", "").trim()
                 .ifBlank { fallbackMeta?.second ?: id.uppercase() }
             val isUsdQuoted = currency != "IRT" && currency != "IRR" && currency != "TOMAN"
+            val iconUrl = listOf(
+                obj.optString("icon", ""),
+                obj.optString("iconUrl", ""),
+                obj.optString("logo", ""),
+                obj.optString("image", ""),
+            ).firstOrNull { it.isNotBlank() }?.trim()
 
             parsed += WatchlistItem(
                 id = id,
@@ -280,6 +286,7 @@ class DaraeiWidgetApiService(
                 isFeatured = id in featuredSet,
                 category = cat.ifBlank { if (isUsdQuoted) "crypto" else "currency" },
                 volume = volume,
+                iconUrl = iconUrl,
             )
         }
 
@@ -461,15 +468,15 @@ class DaraeiWidgetApiService(
             "aed" to ("درهم امارات" to "AED"),
             "try" to ("لیر ترکیه" to "TRY"),
             "cad" to ("دلار کانادا" to "CAD"),
-            "gold18" to ("طلای ۱۸ عیار" to "۱۸ عیار"),
-            "gold24" to ("طلای ۲۴ عیار" to "۲۴ عیار"),
+            "gold18" to ("طلای ۱۸ عیار" to "Gold18"),
+            "gold24" to ("طلای ۲۴ عیار" to "Gold24"),
             "gram" to ("طلای آب‌شده" to "مثقال"),
             "coin" to ("سکه امامی" to "سکه"),
             "bahar" to ("سکه بهار آزادی" to "بهار"),
             "halfcoin" to ("نیم‌سکه" to "نیم"),
             "quartercoin" to ("ربع‌سکه" to "ربع"),
             "gramcoin" to ("سکه گرمی" to "گرمی"),
-            "silver999" to ("نقره ۹۹۹" to "نقره"),
+            "silver999" to ("نقره ۹۹۹" to "Silver999"),
             "btc" to ("بیت‌کوین" to "BTC"),
             "eth" to ("اتریوم" to "ETH"),
             "sol" to ("سولانا" to "SOL"),

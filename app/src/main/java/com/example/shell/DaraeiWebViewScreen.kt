@@ -182,6 +182,7 @@ fun DaraeiWebViewScreen(
             webViewRef?.let { wv ->
                 if (DaraeiConfig.isTrustedOriginUrl(currentPageUrl)) {
                     wv.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                    wv.evaluateJavascript(PWA_LIVE_ICONS_SYNC_JS, null)
                 }
             }
         }
@@ -316,6 +317,8 @@ fun DaraeiWebViewScreen(
     val customTabToolbarColor = pwaBackgroundColor.toArgb()
     val latestCustomTabToolbarColor by rememberUpdatedState(customTabToolbarColor)
     val latestIsPwaDarkMode by rememberUpdatedState(isPwaDarkMode)
+    val latestPendingAuthToken by rememberUpdatedState(pendingAuthToken)
+    val latestOnAuthTokenDelivered by rememberUpdatedState(onAuthTokenDelivered)
 
     Box(
         modifier = modifier
@@ -447,13 +450,14 @@ fun DaraeiWebViewScreen(
                                 }
                                 if (!showLocalSplash) {
                                     view.evaluateJavascript(PWA_STATE_SYNC_JS, null)
+                                    view.evaluateJavascript(PWA_LIVE_ICONS_SYNC_JS, null)
                                 }
-                                val token = pendingAuthToken
+                                val token = latestPendingAuthToken
                                 if (!token.isNullOrBlank() && token != lastDeliveredToken) {
                                     lastDeliveredToken = token
                                     jsBridgeRef?.onNativeLoginAccepted(token)
                                     deliverAuthTokenToPwa(view, token)
-                                    onAuthTokenDelivered()
+                                    latestOnAuthTokenDelivered()
                                 }
                             } else {
                                 isInitialSiteReady = true
@@ -1032,6 +1036,271 @@ private const val PWA_STATE_SYNC_JS = """
   };
   window.addEventListener('storage', function() { pushState(false); });
   document.addEventListener('visibilitychange', function() { pushState(false); });
+})();
+"""
+
+/**
+ * Read-only observer injected strictly on the trusted Daraei origin to mirror the PWA's ACTUAL
+ * rendered asset icons (`<img>` currentSrc URLs and inline `<svg>` markup) into Android's
+ * `WidgetIconCache` via `window.DaraeiBridge.postMessage({ type: 'syncPwaIcons', ... })`.
+ * Whenever the PWA updates any icon (crypto, flag, gold, coin), Android updates automatically.
+ */
+private const val PWA_LIVE_ICONS_SYNC_JS = """
+(function() {
+  if (window.__daraeiLiveIconsSyncInstalled) return;
+  window.__daraeiLiveIconsSyncInstalled = true;
+  var lastSig = '';
+  var timer = null;
+
+  function cleanId(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    var v = raw.trim().toLowerCase();
+    return /^[a-z0-9_-]{2,32}$/.test(v) ? v : '';
+  }
+
+  function extractIdFromElement(el) {
+    var cur = el;
+    for (var depth = 0; cur && depth < 5; depth++) {
+      if (cur.getAttribute) {
+        var direct = cur.getAttribute('data-id') ||
+                     cur.getAttribute('data-asset-id') ||
+                     cur.getAttribute('data-asset') ||
+                     cur.getAttribute('data-symbol');
+        var dClean = cleanId(direct);
+        if (dClean) return dClean;
+        var oc = cur.getAttribute('onclick') || '';
+        var m = oc.match(/['"]([a-zA-Z0-9_-]{2,24})['"]/);
+        if (m && m[1]) {
+          var ocClean = cleanId(m[1]);
+          if (ocClean) return ocClean;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return '';
+  }
+
+  function extractIdFromUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    var m = url.match(/\/(?:logos\/crypto|icons|crypto|coins)\/([a-zA-Z0-9_-]{2,24})\.(?:svg|png|webp|jpg|jpeg)(?:\?|$)/i);
+    return (m && m[1]) ? cleanId(m[1]) : '';
+  }
+
+  function isValidImgSrc(src) {
+    if (!src || typeof src !== 'string') return false;
+    return src.indexOf('https://') === 0 ||
+           src.indexOf('http://') === 0 ||
+           src.indexOf('/') === 0 ||
+           src.indexOf('data:image/') === 0;
+  }
+
+  function isLikelySparklineSvg(svg) {
+    try {
+      var cls = (svg.getAttribute('class') || '').toLowerCase();
+      if (cls.indexOf('spark') !== -1 || cls.indexOf('chart') !== -1) return true;
+      var vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/);
+      if (vb.length === 4) {
+        var vw = parseFloat(vb[2]) || 0;
+        var vh = parseFloat(vb[3]) || 0;
+        if (vw > 0 && vh > 0 && vw > vh * 1.45) return true;
+      }
+      var rect = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+      if (rect && rect.width > 0 && rect.height > 0 && (rect.width > rect.height * 1.45 || rect.width < 14 || rect.height < 14)) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function normalizeSvg(svg) {
+    try {
+      var html = svg.outerHTML || '';
+      if (!html || html.length > 14000) return '';
+      if (html.indexOf('xmlns=') === -1) {
+        html = html.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+      }
+      return html;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function extractBgImageUrl(el) {
+    try {
+      var bg = getComputedStyle(el).backgroundImage || '';
+      var m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+      if (m && m[1] && isValidImgSrc(m[1])) return m[1];
+    } catch (e) {}
+    return '';
+  }
+
+  function probePwaIconFunctions(map) {
+    try {
+      var fn = (typeof window.getAssetIcon === 'function' && window.getAssetIcon) ||
+               (typeof window.assetIcon === 'function' && window.assetIcon) ||
+               (typeof window.renderAssetIcon === 'function' && window.renderAssetIcon) ||
+               (typeof window.iconHtml === 'function' && window.iconHtml) ||
+               null;
+      var cryptoFn = (typeof window.getCryptoIcon === 'function' && window.getCryptoIcon) || null;
+      if (!fn && !cryptoFn) return;
+
+      var idSet = {};
+      var baseIds = [
+        'btc','eth','sol','usdt','bnb','xrp','ton','trx','doge','ada','ltc','avax','link','shib',
+        'usd','eur','gbp','aed','try','cad','aud','chf','sar','cny',
+        'gold18','gold24','coin','bahar','halfcoin','quartercoin','gramcoin','gram','silver999'
+      ];
+      for (var i = 0; i < baseIds.length; i++) idSet[baseIds[i]] = true;
+      try {
+        var st = JSON.parse(localStorage.getItem('darayi-v5') || '{}');
+        if (st && Array.isArray(st.featured)) st.featured.forEach(function(x){ var c = cleanId(x); if (c) idSet[c] = true; });
+        if (st && Array.isArray(st.watch)) st.watch.forEach(function(x){ var c = cleanId(x); if (c) idSet[c] = true; });
+        if (st && Array.isArray(st.holdings)) st.holdings.forEach(function(h){ var c = cleanId(h && h.assetId); if (c) idSet[c] = true; });
+      } catch (e) {}
+
+      var scratch = document.createElement('div');
+      var ids = Object.keys(idSet);
+      for (var k = 0; k < ids.length && Object.keys(map).length < 120; k++) {
+        var id = ids[k];
+        if (map[id]) continue;
+        var html = '';
+        if (fn) {
+          try {
+            var res = fn({ id: id, symbol: id.toUpperCase(), name: id });
+            if (typeof res === 'string' && res.indexOf('<') !== -1) html = res;
+          } catch (e) {}
+          if (!html) {
+            try {
+              var res2 = fn(id);
+              if (typeof res2 === 'string' && res2.indexOf('<') !== -1) html = res2;
+            } catch (e) {}
+          }
+        }
+        if (!html && cryptoFn) {
+          try {
+            var cRes = cryptoFn({ id: id, symbol: id.toUpperCase(), name: id });
+            if (typeof cRes === 'string') {
+              if (isValidImgSrc(cRes)) {
+                map[id] = { id: id, imgUrl: cRes, svg: '' };
+                continue;
+              } else if (cRes.indexOf('<') !== -1) {
+                html = cRes;
+              }
+            }
+          } catch (e) {}
+        }
+        if (!html) continue;
+        scratch.innerHTML = html;
+        var img = scratch.querySelector('img');
+        if (img) {
+          var src = img.getAttribute('src') || '';
+          if (isValidImgSrc(src)) {
+            map[id] = { id: id, imgUrl: src, svg: '' };
+            continue;
+          }
+        }
+        var svg = scratch.querySelector('svg');
+        if (svg && !isLikelySparklineSvg(svg)) {
+          var markup = normalizeSvg(svg);
+          if (markup) {
+            map[id] = { id: id, imgUrl: '', svg: markup };
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  function scanAndSend() {
+    try {
+      if (!window.DaraeiBridge || typeof window.DaraeiBridge.postMessage !== 'function') return;
+      var map = {};
+
+      // 1. Scan all rendered asset cards / rows in the live PWA DOM
+      var nodes = document.querySelectorAll('[data-id],[data-asset-id],[data-asset],[data-symbol],.market-card,.asset-row,.holding-row,.holding-card,.coin-row,.watchlist-item');
+      for (var i = 0; i < nodes.length && Object.keys(map).length < 120; i++) {
+        var el = nodes[i];
+        var id = extractIdFromElement(el);
+        if (!id || map[id]) continue;
+
+        var imgUrl = '';
+        var svgMarkup = '';
+        var img = el.querySelector('img');
+        if (img) {
+          var src = img.currentSrc || img.getAttribute('src') || '';
+          if (!img.complete) {
+            img.addEventListener('load', function() { scheduleScan(350); }, { once: true });
+          }
+          if (isValidImgSrc(src) && (!img.complete || img.naturalWidth > 0)) {
+            imgUrl = src;
+          }
+        }
+        if (!imgUrl) {
+          var iconEl = el.querySelector('.asset-icon,.coin-icon,.crypto-icon,.icon,[class*="icon"]');
+          if (iconEl) imgUrl = extractBgImageUrl(iconEl);
+        }
+        if (!imgUrl) {
+          var svgs = el.querySelectorAll('svg');
+          for (var j = 0; j < svgs.length; j++) {
+            if (!isLikelySparklineSvg(svgs[j])) {
+              svgMarkup = normalizeSvg(svgs[j]);
+              if (svgMarkup) break;
+            }
+          }
+        }
+        if (imgUrl || svgMarkup) {
+          map[id] = { id: id, imgUrl: imgUrl, svg: svgMarkup };
+        }
+      }
+
+      // 2. Also scan every visible <img> on the page whose URL or ancestor identifies an asset
+      var imgs = document.querySelectorAll('img');
+      for (var m = 0; m < imgs.length && Object.keys(map).length < 120; m++) {
+        var im = imgs[m];
+        var imSrc = im.currentSrc || im.getAttribute('src') || '';
+        if (!isValidImgSrc(imSrc)) continue;
+        if (!im.complete) {
+          im.addEventListener('load', function() { scheduleScan(350); }, { once: true });
+        }
+        if (im.complete && im.naturalWidth === 0) continue;
+        var imId = extractIdFromUrl(imSrc) || extractIdFromElement(im);
+        if (imId && !map[imId]) {
+          map[imId] = { id: imId, imgUrl: imSrc, svg: '' };
+        }
+      }
+
+      // 3. Probe the live site's own icon function for off-screen assets (e.g. btc when viewing Portfolio)
+      probePwaIconFunctions(map);
+
+      var list = [];
+      var totalLen = 0;
+      var keys = Object.keys(map);
+      for (var k = 0; k < keys.length; k++) {
+        var item = map[keys[k]];
+        var approx = (item.imgUrl ? item.imgUrl.length : 0) + (item.svg ? item.svg.length : 0) + 64;
+        if (totalLen + approx > 380000) break;
+        list.push(item);
+        totalLen += approx;
+      }
+      if (!list.length) return;
+
+      var payload = JSON.stringify({ type: 'syncPwaIcons', icons: list });
+      if (payload === lastSig) return;
+      lastSig = payload;
+      window.DaraeiBridge.postMessage(payload);
+    } catch (e) {}
+  }
+
+  function scheduleScan(delayMs) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(scanAndSend, delayMs);
+  }
+
+  scheduleScan(900);
+  setTimeout(scanAndSend, 2800);
+  if (typeof MutationObserver === 'function' && document.body) {
+    var obs = new MutationObserver(function() { scheduleScan(1200); });
+    obs.observe(document.body, { childList: true, subtree: true });
+  }
 })();
 """
 

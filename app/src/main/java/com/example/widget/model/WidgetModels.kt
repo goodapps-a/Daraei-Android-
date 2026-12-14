@@ -31,6 +31,8 @@ data class WatchlistItem(
     val volume: Double = 0.0,
     /** Real price history series from /api/history?id=...&range=1D for Single Asset sparkline. */
     val sparkline: List<Double> = emptyList(),
+    /** Optional live icon URL/path/SVG returned directly by the PWA's /api/prices API. */
+    val iconUrl: String? = null,
 )
 
 data class WatchlistSnapshot(

@@ -8,9 +8,11 @@ import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.LocalSize
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.provideContent
 import androidx.glance.currentState
@@ -19,6 +21,7 @@ import androidx.glance.layout.Box
 import androidx.glance.layout.ContentScale
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.padding
+import androidx.glance.layout.size
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import com.example.R
 import com.example.config.DaraeiConfig
@@ -27,13 +30,14 @@ import com.example.widget.repository.DaraeiWidgetRepository
 import com.example.widget.repository.SingleAssetWidgetUiState
 
 /**
- * Widget 3: True 2x2 Square Single Asset Widget ("تک ارز") rendered via high-DPI Canvas with
- * authentic Vazirmatn 400–900 font weights and exact GitHub repository icons, matching the live
- * website's `#featuredGrid .market-card` 1:1.
+ * Widget 3: True 1:1 Square Single Asset Widget ("تک ارز") rendered via high-DPI Canvas with
+ * authentic Vazirmatn 400–900 font weights and exact Daraei site icons, matching the live
+ * website's `#featuredGrid .market-card` 1:1 even on tall MIUI/HyperOS home-screen cells.
  */
 class SingleAssetWidget : GlanceAppWidget() {
 
     override val stateDefinition = PreferencesGlanceStateDefinition
+    override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
@@ -75,6 +79,8 @@ class SingleAssetWidget : GlanceAppWidget() {
         val openAction = actionStartActivity(
             createOpenAppIntent(context, DaraeiConfig.WATCHLIST_PAGE_PATH),
         )
+        val widgetSize = LocalSize.current
+        val squareSide = minOf(widgetSize.width, widgetSize.height).coerceAtLeast(110.dp)
         val asset = state.selectedAsset
 
         if (asset == null) {
@@ -90,19 +96,24 @@ class SingleAssetWidget : GlanceAppWidget() {
                 palette = palette,
             )
             Box(
-                modifier = GlanceModifier
-                    .fillMaxSize()
-                    .applyCardBackground(palette)
-                    .clickable(openAction)
-                    .padding(12.dp),
+                modifier = GlanceModifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                Image(
-                    provider = ImageProvider(emptyBmp),
-                    contentDescription = context.getString(R.string.widget_single_asset_label),
-                    contentScale = ContentScale.Fit,
-                    modifier = GlanceModifier.fillMaxSize(),
-                )
+                Box(
+                    modifier = GlanceModifier
+                        .size(squareSide)
+                        .applyCardBackground(palette)
+                        .clickable(openAction)
+                        .padding(12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(emptyBmp),
+                        contentDescription = context.getString(R.string.widget_single_asset_label),
+                        contentScale = ContentScale.Fit,
+                        modifier = GlanceModifier.fillMaxSize(),
+                    )
+                }
             }
             return
         }
@@ -116,18 +127,23 @@ class SingleAssetWidget : GlanceAppWidget() {
         )
 
         Box(
-            modifier = GlanceModifier
-                .fillMaxSize()
-                .applyCardBackground(palette)
-                .clickable(openAction),
+            modifier = GlanceModifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
-            Image(
-                provider = ImageProvider(cardBmp),
-                contentDescription = asset.name,
-                contentScale = ContentScale.Fit,
-                modifier = GlanceModifier.fillMaxSize(),
-            )
+            Box(
+                modifier = GlanceModifier
+                    .size(squareSide)
+                    .applyCardBackground(palette)
+                    .clickable(openAction),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    provider = ImageProvider(cardBmp),
+                    contentDescription = asset.name,
+                    contentScale = ContentScale.FillBounds,
+                    modifier = GlanceModifier.fillMaxSize(),
+                )
+            }
         }
     }
 }

@@ -253,7 +253,7 @@ internal fun LiveListWidgetPreview(
         items.take(3).ifEmpty {
             listOf(
                 WatchlistItem("usd", "دلار آمریکا", "USD", 82_450.0, 0.45, category = "currency"),
-                WatchlistItem("gold18", "طلای ۱۸ عیار", "۱۸ عیار", 6_820_000.0, 1.20, category = "gold"),
+                WatchlistItem("gold18", "طلای ۱۸ عیار", "Gold18", 6_820_000.0, 1.20, category = "gold"),
                 WatchlistItem("usdt", "تتر", "USDT", 82_900.0, -0.15, category = "crypto"),
             )
         }
@@ -338,8 +338,8 @@ internal fun LiveListWidgetPreview(
 }
 
 /**
- * Live interactive preview for the redesigned Portfolio widget (no top "پرتفوی" label, centered
- * large hero total value, larger holding typography, dark-mode-ready refresh button).
+ * Live interactive preview for the 4x2 Portfolio widget matching the exact home-screen
+ * [PortfolioLayoutMetrics] proportions (dynamic 2-row spacious scaling and 3-row balanced scaling).
  */
 @Composable
 internal fun LivePortfolioWidgetPreview(
@@ -362,22 +362,35 @@ internal fun LivePortfolioWidgetPreview(
     } else {
         stringResource(R.string.unit_toman_short)
     }
+    val headerLabel = stringResource(R.string.preview_portfolio_title)
 
     val effectiveHoldings = remember(holdings) {
-        holdings.take(2).ifEmpty {
+        holdings.take(3).ifEmpty {
             listOf(
-                PortfolioHoldingComputed("gold18", "طلای ۱۸ عیار", "۱۸ عیار", 3.8, 21_847_000.0, 25_792_600.0, 3_945_600.0, 18.06),
-                PortfolioHoldingComputed("sol", "سولانا", "SOL", 1.5, 21_990_000.0, 23_743_568.0, 1_753_568.0, 7.97),
+                PortfolioHoldingComputed("gold18", "طلای ۱۸ عیار", "18", 1.0, 21_847_000.0, 24_623_900.0, 2_776_900.0, 12.71),
+                PortfolioHoldingComputed("sol", "سولانا", "SOL", 2.0, 21_990_000.0, 18_421_785.0, -3_568_215.0, -16.23),
+                PortfolioHoldingComputed("usd", "دلار آمریکا", "USD", 20.0, 1_711_500.0, 1_711_500.0, 0.0, 0.0),
             )
         }
     }
-    val effectiveTotal = if (holdings.isNotEmpty()) totalValue else 49_536_168.0
-    val effectivePnlPct = if (holdings.isNotEmpty()) totalPnlPercent else 13.0
-    val effectivePnlAmt = if (holdings.isNotEmpty()) totalPnlAmount else 5_697_728.0
+    val effectiveTotal = if (holdings.isNotEmpty()) totalValue else 44_757_185.0
+    val effectivePnlPct = if (holdings.isNotEmpty()) totalPnlPercent else -1.74
+    val effectivePnlAmt = if (holdings.isNotEmpty()) totalPnlAmount else -792_755.0
 
-    val heroBmp = remember(effectiveTotal, effectivePnlPct, effectivePnlAmt, currencyUnit, privacyMode, palette) {
+    val previewW = 328f
+    val previewH = 192f
+    val metrics = remember(effectiveHoldings.size) {
+        com.example.widget.ui.PortfolioLayoutMetrics.compute(
+            widgetWidthDp = previewW,
+            widgetHeightDp = previewH,
+            holdingCount = effectiveHoldings.size,
+        )
+    }
+
+    val heroBmp = remember(effectiveTotal, effectivePnlPct, effectivePnlAmt, currencyUnit, privacyMode, palette, metrics) {
         WidgetBitmapRenderer.renderPortfolioHeroHeader(
             context = context,
+            headerLabel = headerLabel,
             totalValueNumber = PortfolioCalculator.formatMoney(
                 amountInToman = effectiveTotal,
                 unit = currencyUnit,
@@ -400,9 +413,11 @@ internal fun LivePortfolioWidgetPreview(
             privacyMode = privacyMode,
             offlineLabel = null,
             palette = palette,
+            targetWidthDp = metrics.innerWidthDp,
+            targetHeightDp = metrics.headerHeightDp,
         )
     }
-    val rowBitmaps = remember(effectiveHoldings, currencyUnit, privacyMode, palette) {
+    val rowBitmaps = remember(effectiveHoldings, currencyUnit, privacyMode, palette, metrics) {
         effectiveHoldings.mapIndexed { idx, holding ->
             WidgetBitmapRenderer.renderPortfolioHoldingRow(
                 context = context,
@@ -412,6 +427,8 @@ internal fun LivePortfolioWidgetPreview(
                 privacyMode = privacyMode,
                 palette = palette,
                 drawBottomDivider = idx < effectiveHoldings.lastIndex,
+                targetWidthDp = metrics.innerWidthDp,
+                targetHeightDp = metrics.rowHeightDp,
             )
         }
     }
@@ -420,45 +437,79 @@ internal fun LivePortfolioWidgetPreview(
         PreviewWidgetCardSurface(
             palette = palette,
             modifier = modifier
+                .widthIn(max = previewW.dp)
                 .fillMaxWidth()
-                .widthIn(max = 360.dp),
+                .height(previewH.dp),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
-                Row(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = metrics.padHDp.dp,
+                        end = metrics.padHDp.dp,
+                        top = metrics.padTopDp.dp,
+                        bottom = metrics.padBottomDp.dp,
+                    ),
+            ) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .height(metrics.headerHeightDp.dp),
                 ) {
                     Image(
                         bitmap = heroBmp.asImageBitmap(),
                         contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(58.dp),
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize(),
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    PreviewRefreshPill(palette)
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 78.dp, top = 0.dp)
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    palette.isGlass && palette.isDark -> Color(0x26FFFFFF)
+                                    palette.isGlass -> Color(0x66FFFFFF)
+                                    palette.isDark -> Color(0xFF232833)
+                                    else -> Color(0xFFF1F5F9)
+                                },
+                            )
+                            .border(
+                                0.8.dp,
+                                when {
+                                    palette.isGlass && palette.isDark -> Color(0x45FFFFFF)
+                                    palette.isGlass -> Color(0xB8FFFFFF)
+                                    palette.isDark -> Color(0xFF353D4F)
+                                    else -> Color(0xFFE2E8F0)
+                                },
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(palette.refreshIconDrawable),
+                            contentDescription = null,
+                            modifier = Modifier.size(11.dp),
+                        )
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(1.dp)
                         .background(Color(palette.dividerArgb)),
                 )
-                Spacer(modifier = Modifier.height(2.dp))
 
                 rowBitmaps.forEach { bmp ->
                     Image(
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = null,
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.FillBounds,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(54.dp),
+                            .height(metrics.rowHeightDp.dp),
                     )
                 }
             }

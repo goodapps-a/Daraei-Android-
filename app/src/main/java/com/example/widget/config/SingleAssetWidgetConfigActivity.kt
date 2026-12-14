@@ -190,6 +190,7 @@ internal fun AssetPickerIcon(
     val bitmap by produceState<Bitmap>(
         initialValue = initialBitmap,
         key1 = item.id,
+        key2 = item.iconUrl,
     ) {
         value = WidgetIconCache.loadOrFetchBitmap(
             context = context,
@@ -197,6 +198,7 @@ internal fun AssetPickerIcon(
             symbol = item.symbol,
             name = item.name,
             category = item.category,
+            iconUrl = item.iconUrl,
         )
     }
 

@@ -264,7 +264,41 @@ class ProductionHardeningTest {
     }
 
     @Test
-    fun tetherAndCryptoIcons_preserveTransparencyWithoutBackdropCircle() {
+    fun livePwaIcons_overrideFallbacksDynamicallyWithoutHardcodedCryptoPngs() = runTest {
+        // 1. Verify NO hardcoded local crypto PNGs (like btc.png) are bundled in assets
+        val bundledCryptoAssets = runCatching {
+            context.assets.list("widget_icons/crypto").orEmpty().toList()
+        }.getOrDefault(emptyList())
+        assertTrue(
+            "Hardcoded crypto PNG assets must not exist: $bundledCryptoAssets",
+            bundledCryptoAssets.isEmpty(),
+        )
+
+        // 2. Live PWA SVG ingestion (e.g. borderless Tether SVG or updated Bitcoin SVG) overrides
+        //    dynamically and preserves transparent corners with ZERO backdrop circle
+        val tetherSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <path d="M8.6 4.8 L30.4 6.7 L18 32 Z" fill="#009393"/>
+            </svg>
+        """.trimIndent()
+        val btcSvgV1 = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <circle cx="18" cy="18" r="14" fill="#F7931A"/>
+            </svg>
+        """.trimIndent()
+        val payload = org.json.JSONObject().put(
+            "icons",
+            org.json.JSONArray()
+                .put(org.json.JSONObject().put("id", "usdt").put("svg", tetherSvg))
+                .put(org.json.JSONObject().put("id", "btc").put("svg", btcSvgV1)),
+        ).toString()
+
+        val firstSync = WidgetIconCache.ingestLivePwaIcons(context, payload)
+        assertTrue(firstSync.iconsChanged)
+        // Re-ingesting identical PWA payload must be a no-op
+        val duplicateSync = WidgetIconCache.ingestLivePwaIcons(context, payload)
+        assertFalse(duplicateSync.iconsChanged)
+
         val usdt = WidgetIconCache.resolveSiteIconBitmap(
             context = context,
             id = "usdt",
@@ -275,13 +309,43 @@ class ProductionHardeningTest {
         )
         assertEquals(96, usdt.width)
         assertEquals(96, usdt.height)
-        // Outer corners of Tether shield must be fully transparent (zero backdrop circle)
         assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(0, 0)))
         assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(95, 0)))
         assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(0, 95)))
         assertEquals(0, android.graphics.Color.alpha(usdt.getPixel(95, 95)))
 
-        // prepareCryptoBitmap must strip opaque white matte on outer corners while keeping inner white symbols
+        // 3. When the PWA updates Bitcoin's icon, ingestLivePwaIcons detects the change immediately
+        val btcSvgV2 = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <rect x="6" y="6" width="24" height="24" fill="#10B981"/>
+            </svg>
+        """.trimIndent()
+        val updatedPayload = org.json.JSONObject().put(
+            "icons",
+            org.json.JSONArray()
+                .put(org.json.JSONObject().put("id", "btc").put("svg", btcSvgV2)),
+        ).toString()
+        val secondSync = WidgetIconCache.ingestLivePwaIcons(context, updatedPayload)
+        assertTrue(secondSync.iconsChanged)
+
+        // 4. Verify DaraeiJsBridge allowlists syncPwaIcons strictly on trusted main frame
+        val bridge = DaraeiJsBridge(context = context, onThemeUpdate = { _, _ -> })
+        assertTrue(
+            bridge.handleWebMessage(
+                rawJson = """{"type":"syncPwaIcons","icons":[]}""",
+                sourceOrigin = DaraeiConfig.trustedOrigin,
+                isMainFrame = true,
+            ),
+        )
+        assertFalse(
+            bridge.handleWebMessage(
+                rawJson = """{"type":"syncPwaIcons","icons":[]}""",
+                sourceOrigin = "https://evil.example.com",
+                isMainFrame = true,
+            ),
+        )
+
+        // 5. prepareCryptoBitmap must strip opaque white matte on outer corners while keeping inner white symbols
         val whiteMatte = android.graphics.Bitmap.createBitmap(24, 24, android.graphics.Bitmap.Config.ARGB_8888)
         whiteMatte.eraseColor(android.graphics.Color.WHITE)
         for (y in 4..19) {
@@ -289,7 +353,6 @@ class ProductionHardeningTest {
                 whiteMatte.setPixel(x, y, 0xFF009393.toInt())
             }
         }
-        // Interior white symbol pixel inside the teal shape
         whiteMatte.setPixel(12, 12, android.graphics.Color.WHITE)
 
         val stripped = WidgetIconCache.stripOpaqueWhiteMatteIfNeeded(whiteMatte)
@@ -348,5 +411,200 @@ class ProductionHardeningTest {
         val repo = DaraeiWidgetRepository(context)
         val uiState = repo.readWatchlistUiState(appWidgetId = 77)
         assertFalse(uiState.snapshot.isOffline)
+    }
+
+    @Test
+    fun widgetSizingModes_useExactSizeAndPortfolioHydratesLiveSiteSymbols() {
+        assertEquals(
+            androidx.glance.appwidget.SizeMode.Exact,
+            com.example.widget.ui.SingleAssetWidget().sizeMode,
+        )
+        assertEquals(
+            androidx.glance.appwidget.SizeMode.Exact,
+            com.example.widget.ui.PortfolioWidget().sizeMode,
+        )
+
+        val cacheStore = WidgetCacheStore(context)
+        cacheStore.saveWatchlist(
+            WatchlistSnapshot(
+                items = listOf(
+                    WatchlistItem(
+                        id = "gold18",
+                        name = "طلای ۱۸ عیار",
+                        symbol = "Gold18",
+                        latestPrice = 26_548_306.0,
+                        changePercent = 1.25,
+                        category = "gold",
+                    ),
+                ),
+                lastUpdatedEpochMillis = 1_700_000_000_000L,
+            ),
+        )
+        cacheStore.savePortfolio(
+            PortfolioSnapshot(
+                holdings = listOf(
+                    PortfolioHoldingInput(
+                        id = "gold18",
+                        name = "طلای قدیمی",
+                        symbol = "۱۸ عیار",
+                        quantity = 1.0,
+                        averageBuyPrice = 20_000_000.0,
+                        currentPrice = 26_548_306.0,
+                    ),
+                ),
+                lastUpdatedEpochMillis = 1_700_000_000_000L,
+            ),
+        )
+
+        val repo = DaraeiWidgetRepository(context)
+        val portfolioUi = repo.readPortfolioUiState(appWidgetId = 88)
+        assertEquals(1, portfolioUi.summary.holdings.size)
+        val holding = portfolioUi.summary.holdings.first()
+        assertEquals("Gold18", holding.symbol)
+        assertEquals("طلای ۱۸ عیار", holding.name)
+        assertEquals(6_548_306.0, holding.profitLossAmount, 0.01)
+
+        val palette = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK)
+        val rowBmp = WidgetBitmapRenderer.renderPortfolioHoldingRow(
+            context = context,
+            holding = holding,
+            currencyUnit = CurrencyUnit.TOMAN,
+            unitShort = "T",
+            privacyMode = false,
+            palette = palette,
+        )
+        assertTrue(rowBmp.width > 200 && rowBmp.height > 40)
+        assertTrue(rowBmp.allocationByteCount < 200_000)
+    }
+
+    @Test
+    fun portfolioLayoutMetrics_fitTwoAndThreeRowsWithoutClippingAndMatchExactBitmapAspectRatio() {
+        val boxes = listOf(
+            340f to 200f, // MIUI 4x2 reference card
+            300f to 140f, // Compact launcher 4x2
+            340f to 290f, // Resized 4x3 card
+        )
+
+        for ((w, h) in boxes) {
+            val twoRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 2)
+            val threeRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 3)
+
+            // Both 2-row and 3-row layouts must fit inside widgetHeightDp with ZERO bottom clipping
+            val used2 = twoRow.padTopDp + twoRow.padBottomDp + twoRow.headerHeightDp +
+                com.example.widget.ui.PortfolioLayoutMetrics.DIVIDER_HEIGHT_DP + (2f * twoRow.rowHeightDp)
+            val used3 = threeRow.padTopDp + threeRow.padBottomDp + threeRow.headerHeightDp +
+                com.example.widget.ui.PortfolioLayoutMetrics.DIVIDER_HEIGHT_DP + (3f * threeRow.rowHeightDp)
+
+            assertTrue("2-row layout overflowed ${w}x${h}: used=$used2", used2 <= h + 0.5f)
+            assertTrue("3-row layout overflowed ${w}x${h}: used=$used3", used3 <= h + 0.5f)
+            assertFalse(twoRow.useScrollableList)
+            assertFalse(threeRow.useScrollableList)
+
+            // 2-row mode must scale rows significantly larger than 3-row mode (matching both screenshots)
+            assertTrue(
+                "Expected 2-row height (${twoRow.rowHeightDp}) > 3-row height (${threeRow.rowHeightDp}) on ${w}x${h}",
+                twoRow.rowHeightDp > threeRow.rowHeightDp + 6f,
+            )
+
+            // 4+ holdings must enable smooth scrollable list
+            val fiveRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 5)
+            assertTrue(fiveRow.useScrollableList)
+        }
+
+        // Verify exact rendered bitmap aspect ratio matches PortfolioLayoutMetrics & stays under API 30 Binder limit
+        val miuiMetrics = com.example.widget.ui.PortfolioLayoutMetrics.compute(340f, 200f, holdingCount = 3)
+        val palette = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK)
+        val hero = WidgetBitmapRenderer.renderPortfolioHeroHeader(
+            context = context,
+            headerLabel = "Portfolio",
+            totalValueNumber = "44,757,185",
+            unitShort = "T",
+            pnlPercentText = "-1.74%",
+            pnlAmountText = "-792,755",
+            updatedTime = "20:22",
+            isProfit = false,
+            privacyMode = false,
+            offlineLabel = null,
+            palette = palette,
+            targetWidthDp = miuiMetrics.innerWidthDp,
+            targetHeightDp = miuiMetrics.headerHeightDp,
+        )
+        val holding = PortfolioHoldingComputed(
+            id = "sol",
+            name = "سولانا",
+            symbol = "SOL",
+            quantity = 2.0,
+            totalCost = 21_990_000.0,
+            currentValue = 18_421_785.0,
+            profitLossAmount = -3_568_215.0,
+            profitLossPercent = -16.23,
+        )
+        val row = WidgetBitmapRenderer.renderPortfolioHoldingRow(
+            context = context,
+            holding = holding,
+            currencyUnit = CurrencyUnit.TOMAN,
+            unitShort = "T",
+            privacyMode = false,
+            palette = palette,
+            drawBottomDivider = true,
+            targetWidthDp = miuiMetrics.innerWidthDp,
+            targetHeightDp = miuiMetrics.rowHeightDp,
+        )
+
+        val expectedHeroAspect = miuiMetrics.innerWidthDp / miuiMetrics.headerHeightDp
+        val actualHeroAspect = hero.width.toFloat() / hero.height.toFloat()
+        assertTrue(
+            "Hero aspect ratio mismatch: expected=$expectedHeroAspect actual=$actualHeroAspect",
+            kotlin.math.abs(expectedHeroAspect - actualHeroAspect) < 0.12f,
+        )
+
+        val expectedRowAspect = miuiMetrics.innerWidthDp / miuiMetrics.rowHeightDp
+        val actualRowAspect = row.width.toFloat() / row.height.toFloat()
+        assertTrue(
+            "Row aspect ratio mismatch: expected=$expectedRowAspect actual=$actualRowAspect",
+            kotlin.math.abs(expectedRowAspect - actualRowAspect) < 0.2f,
+        )
+
+        val totalBinderBytes = hero.allocationByteCount + (WidgetBitmapRenderer.maxVisibleRows() * row.allocationByteCount)
+        assertTrue(
+            "Portfolio Binder payload exceeded safe 750KB budget on API 30: $totalBinderBytes",
+            totalBinderBytes < 750_000,
+        )
+    }
+
+    @Test
+    fun domCapturedLivePwaIcon_isProtectedFromBackgroundPrefetchOverwrites() = runTest {
+        val btcSiteSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+              <circle cx="18" cy="18" r="16" fill="#F7931A"/>
+            </svg>
+        """.trimIndent()
+        val payload = org.json.JSONObject().put(
+            "icons",
+            org.json.JSONArray().put(org.json.JSONObject().put("id", "btc").put("svg", btcSiteSvg)),
+        ).toString()
+
+        val ingested = WidgetIconCache.ingestLivePwaIcons(context, payload)
+        assertTrue(ingested.iconsChanged)
+
+        // Running background prefetchAssetIcons with a different external iconUrl must NOT overwrite
+        // the live DOM-captured SVG icon!
+        val overwritten = WidgetIconCache.prefetchAssetIcons(
+            context = context,
+            assets = listOf(
+                com.example.widget.cache.AssetIconRequest(
+                    id = "btc",
+                    symbol = "BTC",
+                    name = "بیت‌کوین",
+                    category = "crypto",
+                    iconUrl = "data:image/svg+xml;utf8," + java.net.URLEncoder.encode(
+                        """<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36"><rect width="36" height="36" fill="#FF0000"/></svg>""",
+                        "UTF-8",
+                    ),
+                ),
+            ),
+            forceRefresh = true,
+        )
+        assertFalse("Background prefetch must not overwrite live DOM-captured PWA icon", overwritten)
     }
 }

@@ -27,7 +27,7 @@ object DaraeiConfig {
      * Verified Cloudflare Worker API routes from src/worker.js.
      */
     const val PRICES_ENDPOINT: String = "/api/prices"
-    const val CRYPTO_ICONS_ENDPOINT: String = "/api/crypto-icons?v=7"
+    const val CRYPTO_ICONS_ENDPOINT: String = "/api/crypto-icons"
     const val USER_DATA_ENDPOINT: String = "/api/me/data"
     const val HISTORY_ENDPOINT: String = "/api/history"
     const val ME_ENDPOINT: String = "/api/me"

@@ -11,6 +11,8 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.util.Base64
+import android.util.LruCache
 import androidx.core.content.res.ResourcesCompat
 import com.caverock.androidsvg.SVG
 import com.example.R
@@ -20,30 +22,53 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import android.util.LruCache
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+data class AssetIconRequest(
+    val id: String,
+    val symbol: String = "",
+    val name: String? = null,
+    val category: String? = null,
+    val iconUrl: String? = null,
+)
+
+data class LivePwaIconsSyncResult(
+    val iconsChanged: Boolean,
+    val liveLabelsById: Map<String, Pair<String, String>>,
+)
+
 /**
- * Exact Android implementation of the Daraei website's icon pipeline (`src/index.html` —
- * `assetIcon()`, `goldCoinSvg()`, `goldBarSvg()`, `COUNTRY_FLAGS`, and `getCryptoIcon()`):
+ * 100% Live-PWA-Driven Icon Engine for Daraei Man widgets and pickers.
  *
- * 1. Gold bars & coins (`gold18`, `gold24`, `coin`, `bahar`, `halfcoin`, `quartercoin`,
- *    `gramcoin`, `silver999`, `gram`/`mesghal`): rendered from the exact site SVG markup via
- *    AndroidSVG + Vazirmatn Black badge overlay.
- * 2. Fiat currencies (all 38 `COUNTRY_FLAGS` codes): rendered from the exact bundled repository
- *    SVGs in `assets/widget_icons/flags/<code>.svg` via AndroidSVG.
- * 3. Cryptocurrencies: loaded from bundled `assets/widget_icons/crypto/<key>.png` -> on-disk
- *    cache -> live `/api/crypto-icons?v=7` + `/logos/crypto/<id>.png` using browser-grade headers
- *    (preventing Cloudflare WAF 403 responses) and following exact `getCryptoIcon()` key priority.
+ * Source-of-truth priority (NEVER hardcodes or invents crypto logos like BTC/USDT):
+ * 1. **Live PWA-Synced Icons (`widget_icons_v3/`)**:
+ *    - Live `<img>` URLs & inline `<svg>` markup captured verbatim from the running PWA WebView
+ *      via `DaraeiBridge` (`syncPwaIcons`), OR
+ *    - Live `icon`/`iconUrl`/`logo` fields from `/api/prices`, OR
+ *    - Live icon URLs from `/api/crypto-icons` & `/logos/crypto/<id>.(svg|png)` & `/flags/<code>.svg`
+ *      on `DaraeiConfig.BASE_URL`, revalidated via URL fingerprint, HTTP `ETag`, and short TTL so
+ *      any icon change in the PWA propagates automatically to Android widgets.
+ * 2. **Offline-only emergency fallback (ONLY before first sync / while completely offline)**:
+ *    - Fiat currencies: bundled flag SVG until live PWA syncs.
+ *    - Gold/silver/coins: metal SVG until live PWA DOM `<svg>` or `/api/prices` icon syncs.
+ *    - Cryptocurrencies: clean minimal monogram badge (`BTC`, `USDT`) until live PWA icon downloads
+ *      (zero hardcoded crypto PNGs and zero hardcoded Tether SVG).
  */
 object WidgetIconCache {
 
-    private const val ICON_DIR_NAME = "widget_icons_v2"
+    private const val ICON_DIR_NAME = "widget_icons_v4"
     private const val MAP_FILE_NAME = "crypto_icons_map.json"
-    private const val MAP_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAP_TTL_MS = 2L * 60L * 60L * 1000L // 2 hours
+    private const val ICON_REVALIDATE_TTL_MS = 6L * 60L * 60L * 1000L // 6 hours
     private const val ICON_SIZE_PX = 108
+    private const val DOM_PREFIX = "dom:"
+
+    @Volatile
+    private var legacyCachesPurged = false
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -81,6 +106,9 @@ object WidgetIconCache {
     @Volatile
     private var cachedIconUrls: Map<String, String>? = null
 
+    @Volatile
+    private var cachedIconUrlsFetchedAt: Long = 0L
+
     internal fun memoryCacheSizeKb(): Int = memoryCache.size() + renderedSiteIconCache.size()
 
     internal fun memoryCacheMaxKb(): Int = CRYPTO_MEMORY_CACHE_MAX_KB + SITE_ICON_CACHE_MAX_KB
@@ -90,9 +118,6 @@ object WidgetIconCache {
         renderedSiteIconCache.evictAll()
     }
 
-    /**
-     * Exact 38-country `COUNTRY_FLAGS` map verbatim from `src/index.html`.
-     */
     private val COUNTRY_FLAGS: Map<String, String> = mapOf(
         "usd" to "us", "dollar" to "us",
         "eur" to "eu", "euro" to "eu",
@@ -136,8 +161,24 @@ object WidgetIconCache {
 
     private val BUNDLED_FLAG_CODES: Set<String> = COUNTRY_FLAGS.values.toSet()
 
+    private data class IconMeta(
+        val fingerprint: String,
+        val fetchedAtMs: Long,
+        val etag: String?,
+    )
+
     private fun iconDir(context: Context): File {
-        return File(context.applicationContext.cacheDir, ICON_DIR_NAME).apply { mkdirs() }
+        val cacheRoot = context.applicationContext.cacheDir
+        if (!legacyCachesPurged) {
+            legacyCachesPurged = true
+            listOf("widget_icons_v2", "widget_icons_v3").forEach { legacy ->
+                val oldDir = File(cacheRoot, legacy)
+                if (oldDir.exists()) {
+                    runCatching { oldDir.deleteRecursively() }
+                }
+            }
+        }
+        return File(cacheRoot, ICON_DIR_NAME).apply { mkdirs() }
     }
 
     private fun safeKey(raw: String): String {
@@ -147,6 +188,11 @@ object WidgetIconCache {
     private fun normalizeCryptoName(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         return raw.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+    }
+
+    private fun sha256Short(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
     private fun resolveFlagCountryCode(id: String?, symbol: String?): String? {
@@ -175,11 +221,13 @@ object WidgetIconCache {
     }
 
     /**
-     * Synchronous, guaranteed non-null site-faithful bitmap resolver for widgets and Compose pickers.
-     * Matches `assetIcon(a)` from `src/index.html` exactly:
-     * 1) Gold bars / Silver bars / Gold coins (exact SVG + Vazirmatn Black badge)
-     * 2) Fiat flags (exact bundled repo SVG from `assets/widget_icons/flags/<code>.svg`)
-     * 3) Crypto logos (bundled repo PNG -> disk cache PNG -> clean circular monogram fallback)
+     * Synchronous bitmap resolver used by Glance widgets and initial Compose frames.
+     *
+     * Priority:
+     * 1) Live PWA-synced icon on disk/memory (from live WebView DOM, `/api/prices` `icon`,
+     *    `/api/crypto-icons`, `/logos/crypto/...`, or `/flags/...`) — ALWAYS wins for ALL categories.
+     * 2) Offline-only fallback (metal SVG / bundled flag SVG / clean monogram badge) ONLY when no
+     *    live PWA icon has been synced yet.
      */
     fun resolveSiteIconBitmap(
         context: Context,
@@ -192,7 +240,17 @@ object WidgetIconCache {
         val cleanId = id?.trim()?.lowercase().orEmpty()
         val cleanSym = symbol?.trim()?.lowercase().orEmpty()
 
-        // 1. Gold Bars & Gold Coins — exact site SVGs
+        // 1. ALWAYS prefer live PWA-synced icon across EVERY asset category (crypto, fiat, gold, coins)
+        getLiveSyncedBitmap(context, cleanId, cleanSym, name)?.let { live ->
+            if (live.width == sizePx && live.height == sizePx) return live
+            val scaledKey = "live_${safeKey(cleanId).ifEmpty { safeKey(cleanSym) }}_$sizePx"
+            renderedSiteIconCache.get(scaledKey)?.let { if (!it.isRecycled) return it }
+            val scaled = Bitmap.createScaledBitmap(live, sizePx, sizePx, true)
+            renderedSiteIconCache.put(scaledKey, scaled)
+            return scaled
+        }
+
+        // 2. Offline-only fallback for Gold/Silver/Coins before first live PWA sync
         if (isMetalAsset(cleanId, category)) {
             val metalKey = "metal_${cleanId}_$sizePx"
             renderedSiteIconCache.get(metalKey)?.let { if (!it.isRecycled) return it }
@@ -201,7 +259,7 @@ object WidgetIconCache {
             return bmp
         }
 
-        // 2. Fiat country flags — exact bundled repo SVGs
+        // 3. Offline-only fallback for Fiat country flags before first live PWA sync
         val flagCode = resolveFlagCountryCode(cleanId, cleanSym)
         if (flagCode != null) {
             val flagKey = "flag_${flagCode}_$sizePx"
@@ -213,24 +271,7 @@ object WidgetIconCache {
             }
         }
 
-        // 2b. Tether (USDT): exact borderless teal shield SVG with transparent background (no circle behind it, matching site)
-        if (cleanId == "usdt" || cleanSym == "usdt") {
-            val usdtKey = "crypto_usdt_svg_$sizePx"
-            renderedSiteIconCache.get(usdtKey)?.let { if (!it.isRecycled) return it }
-            val rendered = renderSvgStringToBitmap(buildExactTetherSvg(), sizePx)
-            if (rendered != null) {
-                renderedSiteIconCache.put(usdtKey, rendered)
-                return rendered
-            }
-        }
-
-        // 3. Crypto icon — bundled repo PNG or cached live PNG (natural shape, NO forced circle backdrop)
-        getCachedBitmap(context, cleanId, cleanSym, name)?.let { cached ->
-            if (cached.width == sizePx && cached.height == sizePx) return cached
-            return Bitmap.createScaledBitmap(cached, sizePx, sizePx, true)
-        }
-
-        // 4. Clean circular letter badge fallback (matching `handleFlagImgError` in `src/index.html`)
+        // 4. Clean monogram badge fallback while awaiting live PWA download (ZERO invented crypto logos)
         val label = (symbol?.takeIf { it.isNotBlank() } ?: id ?: name ?: "?")
             .trim()
             .take(3)
@@ -243,10 +284,10 @@ object WidgetIconCache {
     }
 
     /**
-     * Synchronous fast-path read for crypto PNG bitmaps:
-     * checks in-memory cache -> bundled repo `assets/widget_icons/crypto/<key>.png` -> disk cache.
+     * Reads ONLY genuinely live-synced PWA icons from memory or `widget_icons_v3/` on disk.
+     * Never returns bundled or hardcoded assets.
      */
-    fun getCachedBitmap(
+    fun getLiveSyncedBitmap(
         context: Context,
         id: String?,
         symbol: String?,
@@ -255,21 +296,6 @@ object WidgetIconCache {
         val candidates = buildCandidateKeys(id, symbol, name)
         for (key in candidates) {
             memoryCache.get(key)?.let { if (!it.isRecycled) return it }
-
-            // Check bundled GitHub repo PNG in assets/widget_icons/crypto/
-            val bundled = runCatching {
-                context.applicationContext.assets.open("widget_icons/crypto/$key.png").use { stream ->
-                    BitmapFactory.decodeStream(stream)
-                }
-            }.getOrNull()
-            if (bundled != null) {
-                val clean = prepareCryptoBitmap(bundled, ICON_SIZE_PX)
-                if (clean !== bundled) bundled.recycle()
-                memoryCache.put(key, clean)
-                return clean
-            }
-
-            // Check on-disk cache downloaded from live Worker
             val file = File(iconDir(context), "$key.png")
             if (file.exists() && file.length() > 0L) {
                 val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
@@ -283,46 +309,244 @@ object WidgetIconCache {
     }
 
     /**
-     * Prefetches missing crypto icons from `/api/crypto-icons?v=7` and `/logos/crypto/<id>.png`.
+     * Backward-compatible alias for callers checking cached live bitmaps.
+     */
+    fun getCachedBitmap(
+        context: Context,
+        id: String?,
+        symbol: String?,
+        name: String? = null,
+    ): Bitmap? = getLiveSyncedBitmap(context, id, symbol, name)
+
+    /**
+     * Ingests live icons & optional live display labels captured verbatim from the running PWA
+     * WebView DOM (`<img>` `currentSrc` and inline `<svg>` markup) over the trusted `DaraeiBridge`.
+     *
+     * Any changed icon immediately overwrites the disk cache and evicts stale memory entries so
+     * widgets reflect PWA icon updates automatically without an Android app update.
+     */
+    suspend fun ingestLivePwaIcons(
+        context: Context,
+        payloadJson: String,
+    ): LivePwaIconsSyncResult = withContext(Dispatchers.IO) {
+        val root = runCatching { JSONObject(payloadJson) }.getOrNull()
+            ?: return@withContext LivePwaIconsSyncResult(false, emptyMap())
+        val iconsArr = root.optJSONArray("icons")
+            ?: return@withContext LivePwaIconsSyncResult(false, emptyMap())
+
+        var anyChanged = false
+        val labels = LinkedHashMap<String, Pair<String, String>>()
+
+        for (i in 0 until iconsArr.length()) {
+            val entry = iconsArr.optJSONObject(i) ?: continue
+            val rawId = entry.optString("id", "").trim().lowercase()
+            val rawSym = entry.optString("symbol", "").trim()
+            val rawName = entry.optString("name", "").trim()
+            val imgUrl = entry.optString("imgUrl", "").trim()
+            val inlineSvg = entry.optString("svg", "").trim()
+
+            val primaryKey = safeKey(rawId).ifEmpty { safeKey(rawSym) }
+            if (primaryKey.isEmpty()) continue
+
+            if (rawName.isNotEmpty() || rawSym.isNotEmpty()) {
+                labels[primaryKey] = rawName to rawSym
+            }
+
+            val isCircularFlag = resolveFlagCountryCode(rawId, rawSym) != null
+            val existingMeta = readIconMeta(context, primaryKey)
+            val existingFile = File(iconDir(context), "$primaryKey.png")
+
+            when {
+                inlineSvg.startsWith("<svg") || inlineSvg.startsWith("<?xml") -> {
+                    val fp = "${DOM_PREFIX}svg:${sha256Short(inlineSvg)}"
+                    if (existingFile.exists() && existingFile.length() > 0L && existingMeta?.fingerprint == fp) {
+                        continue
+                    }
+                    val rendered = renderSvgStringToBitmap(inlineSvg, ICON_SIZE_PX) ?: continue
+                    val prepared = if (isCircularFlag) {
+                        toCircularBitmap(rendered, ICON_SIZE_PX).also { if (it !== rendered) rendered.recycle() }
+                    } else {
+                        prepareCryptoBitmap(rendered, ICON_SIZE_PX).also { if (it !== rendered) rendered.recycle() }
+                    }
+                    saveLiveIconToDiskAndMemory(context, primaryKey, prepared, fp, etag = null)
+                    anyChanged = true
+                }
+
+                imgUrl.isNotEmpty() -> {
+                    val resolvedUrl = resolveIconUrl(imgUrl)
+                    val fp = when {
+                        imgUrl.startsWith("data:") -> "${DOM_PREFIX}data:${sha256Short(imgUrl)}"
+                        resolvedUrl != null -> "${DOM_PREFIX}url:$resolvedUrl"
+                        else -> continue
+                    }
+                    val isFreshSameSource = existingFile.exists() &&
+                        existingFile.length() > 0L &&
+                        existingMeta?.fingerprint == fp &&
+                        (System.currentTimeMillis() - existingMeta.fetchedAtMs) < ICON_REVALIDATE_TTL_MS
+                    if (isFreshSameSource) continue
+
+                    val synced = syncIconFromSource(
+                        context = context,
+                        key = primaryKey,
+                        rawSource = imgUrl,
+                        circularCrop = isCircularFlag,
+                        forceRefresh = existingMeta?.fingerprint != fp,
+                        fingerprintPrefix = DOM_PREFIX,
+                    )
+                    if (synced) {
+                        anyChanged = true
+                    }
+                }
+            }
+        }
+
+        LivePwaIconsSyncResult(
+            iconsChanged = anyChanged,
+            liveLabelsById = labels,
+        )
+    }
+
+    /**
+     * Backward-compatible overload for simple `(id, symbol)` pairs.
      */
     suspend fun prefetchIcons(
         context: Context,
         assets: Collection<Pair<String, String>>,
-    ) = withContext(Dispatchers.IO) {
-        if (assets.isEmpty()) return@withContext
-        val urlMap = loadOrFetchIconMap(context)
+        forceRefresh: Boolean = false,
+    ) {
+        val requests = assets.map { (id, sym) -> AssetIconRequest(id = id, symbol = sym) }
+        prefetchAssetIcons(context, requests, forceRefresh = forceRefresh)
+    }
 
-        for ((rawId, rawSymbol) in assets) {
-            val cleanId = rawId.trim().lowercase()
-            if (isMetalAsset(cleanId, null) || resolveFlagCountryCode(cleanId, rawSymbol) != null) {
+    /**
+     * Synchronizes live icons directly from the PWA (`/api/prices` `icon`, `/api/crypto-icons`,
+     * `/logos/crypto/...`, `/flags/...`) with ETag/TTL/URL-change revalidation so PWA updates
+     * automatically propagate to Android widgets.
+     */
+    suspend fun prefetchAssetIcons(
+        context: Context,
+        assets: Collection<AssetIconRequest>,
+        forceRefresh: Boolean = false,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (assets.isEmpty()) return@withContext false
+        val urlMap = loadOrFetchIconMap(context, forceRefresh = forceRefresh)
+        var anyChanged = false
+
+        for (asset in assets) {
+            val cleanId = asset.id.trim().lowercase()
+            val primaryKey = safeKey(cleanId).ifEmpty { safeKey(asset.symbol) }
+            if (primaryKey.isEmpty()) continue
+
+            val flagCode = resolveFlagCountryCode(cleanId, asset.symbol)
+            val isCircularFlag = flagCode != null
+            val existingFile = File(iconDir(context), "$primaryKey.png")
+            val existingMeta = readIconMeta(context, primaryKey)
+
+            // 0. PROTECT LIVE PWA DOM-CAPTURED ICONS:
+            //    Icons captured verbatim from the running Daraei website DOM (prefix `dom:`) are
+            //    the highest-authority source of truth and MUST NEVER be overwritten by fallback
+            //    external URLs from `/api/crypto-icons`. If it is a `dom:url:` icon, revalidate
+            //    THAT exact live-site URL via ETag/TTL; if it is an inline `dom:svg:`/`dom:data:`
+            //    icon, keep it intact (the WebView observer updates it automatically on any change).
+            if (existingFile.exists() && existingFile.length() > 0L && existingMeta?.fingerprint?.startsWith(DOM_PREFIX) == true) {
+                val domFp = existingMeta.fingerprint
+                if (domFp.startsWith("${DOM_PREFIX}url:")) {
+                    val exactDomUrl = domFp.removePrefix("${DOM_PREFIX}url:")
+                    if (syncIconFromSource(
+                            context = context,
+                            key = primaryKey,
+                            rawSource = exactDomUrl,
+                            circularCrop = isCircularFlag,
+                            forceRefresh = forceRefresh,
+                            fingerprintPrefix = DOM_PREFIX,
+                        )
+                    ) {
+                        anyChanged = true
+                    }
+                }
                 continue
             }
-            if (getCachedBitmap(context, rawId, rawSymbol) != null) continue
 
-            val candidates = buildCandidateKeys(rawId, rawSymbol, null)
+            // 1. Direct icon URL/SVG provided by `/api/prices` item (works for ANY asset type)
+            val directPriceIcon = asset.iconUrl?.trim().orEmpty()
+            if (directPriceIcon.isNotEmpty()) {
+                if (syncIconFromSource(context, primaryKey, directPriceIcon, circularCrop = isCircularFlag, forceRefresh = forceRefresh)) {
+                    anyChanged = true
+                }
+                continue
+            }
+
+            // 2. Fiat flags: fetch live PWA `/flags/<code>.svg` directly from the website
+            if (flagCode != null) {
+                val liveFlagPath = "/flags/$flagCode.svg"
+                if (syncIconFromSource(context, primaryKey, liveFlagPath, circularCrop = true, forceRefresh = forceRefresh)) {
+                    anyChanged = true
+                }
+                continue
+            }
+
+            // 3. Direct live website `/logos/crypto/<key>.(svg|png|webp)` FIRST (matches the site's
+            //    own curated logos for BTC, ETH, SOL, USDT, etc. BEFORE falling back to external
+            //    `/api/crypto-icons` map URLs)
+            if (!isMetalAsset(cleanId, asset.category)) {
+                val logoKeys = linkedSetOf(primaryKey)
+                val symKey = safeKey(asset.symbol)
+                if (symKey.isNotEmpty()) logoKeys.add(symKey)
+
+                var syncedFromSiteLogo = false
+                for (lk in logoKeys) {
+                    for (ext in listOf("svg", "png", "webp")) {
+                        val candidatePath = "/logos/crypto/$lk.$ext"
+                        if (syncIconFromSource(
+                                context = context,
+                                key = primaryKey,
+                                rawSource = candidatePath,
+                                circularCrop = false,
+                                forceRefresh = forceRefresh,
+                            )
+                        ) {
+                            anyChanged = true
+                            syncedFromSiteLogo = true
+                            break
+                        }
+                        // Also recognize if this exact site logo was already cached & fresh (returned false for 304/fresh)
+                        val refreshedMeta = readIconMeta(context, primaryKey)
+                        val expectedFp = "url:${DaraeiConfig.BASE_URL.trimEnd('/')}$candidatePath"
+                        if (existingFile.exists() && existingFile.length() > 0L && refreshedMeta?.fingerprint == expectedFp) {
+                            syncedFromSiteLogo = true
+                            break
+                        }
+                    }
+                    if (syncedFromSiteLogo) break
+                }
+                if (syncedFromSiteLogo) continue
+            }
+
+            // 4. Fallback to live `/api/crypto-icons` map from the Daraei Cloudflare Worker
+            val candidates = buildCandidateKeys(asset.id, asset.symbol, asset.name)
             val matchedKey = candidates.firstOrNull { urlMap.containsKey(it) }
             if (matchedKey != null) {
                 val rawUrl = urlMap[matchedKey]
                 if (!rawUrl.isNullOrBlank()) {
-                    val bmp = downloadAndCacheIcon(context, safeKey(rawId).ifEmpty { matchedKey }, rawUrl)
-                    if (bmp != null) continue
+                    val synced = syncIconFromSource(
+                        context = context,
+                        key = primaryKey,
+                        rawSource = rawUrl,
+                        circularCrop = false,
+                        forceRefresh = forceRefresh,
+                    )
+                    if (synced) anyChanged = true
+                    continue
                 }
             }
-
-            // Direct site fallback: https://darayi.clearworks.workers.dev/logos/crypto/<id>.png
-            val directKey = safeKey(rawId).ifEmpty { safeKey(rawSymbol) }
-            if (directKey.isNotEmpty()) {
-                downloadAndCacheIcon(
-                    context = context,
-                    key = directKey,
-                    rawUrl = "/logos/crypto/$directKey.png",
-                )
-            }
         }
+
+        anyChanged
     }
 
     /**
-     * Loads or fetches a single asset icon asynchronously (used by Compose asset pickers).
+     * Loads or fetches a single asset's LIVE icon from the PWA (used by Compose asset pickers).
+     * Never stops at a bundled/hardcoded fallback when online!
      */
     suspend fun loadOrFetchBitmap(
         context: Context,
@@ -330,29 +554,38 @@ object WidgetIconCache {
         symbol: String?,
         name: String? = null,
         category: String? = null,
+        iconUrl: String? = null,
     ): Bitmap {
         val cleanId = id?.trim()?.lowercase().orEmpty()
-        if (isMetalAsset(cleanId, category) || resolveFlagCountryCode(cleanId, symbol) != null) {
-            return resolveSiteIconBitmap(context, id, symbol, name, category)
-        }
-        getCachedBitmap(context, id, symbol, name)?.let { return it }
+        val primaryKey = safeKey(cleanId).ifEmpty { safeKey(symbol.orEmpty()) }
 
-        withContext(Dispatchers.IO) {
-            val urlMap = loadOrFetchIconMap(context)
-            val candidates = buildCandidateKeys(id, symbol, name)
-            val matchedKey = candidates.firstOrNull { urlMap.containsKey(it) }
-            val storeKey = safeKey(id.orEmpty()).ifEmpty { matchedKey ?: safeKey(symbol.orEmpty()) }
-            if (matchedKey != null && storeKey.isNotEmpty()) {
-                val rawUrl = urlMap[matchedKey]
-                if (!rawUrl.isNullOrBlank()) {
-                    val downloaded = downloadAndCacheIcon(context, storeKey, rawUrl)
-                    if (downloaded != null) return@withContext
-                }
-            }
-            if (storeKey.isNotEmpty()) {
-                downloadAndCacheIcon(context, storeKey, "/logos/crypto/$storeKey.png")
+        // If we already have a fresh live PWA icon on disk, return it immediately
+        if (primaryKey.isNotEmpty()) {
+            val meta = readIconMeta(context, primaryKey)
+            val isFresh = meta != null && (System.currentTimeMillis() - meta.fetchedAtMs) < ICON_REVALIDATE_TTL_MS
+            if (isFresh) {
+                getLiveSyncedBitmap(context, id, symbol, name)?.let { return it }
             }
         }
+
+        if (primaryKey.isNotEmpty()) {
+            runCatching {
+                prefetchAssetIcons(
+                    context = context,
+                    assets = listOf(
+                        AssetIconRequest(
+                            id = cleanId.ifEmpty { primaryKey },
+                            symbol = symbol.orEmpty(),
+                            name = name,
+                            category = category,
+                            iconUrl = iconUrl,
+                        ),
+                    ),
+                    forceRefresh = false,
+                )
+            }
+        }
+
         return resolveSiteIconBitmap(context, id, symbol, name, category)
     }
 
@@ -384,25 +617,41 @@ object WidgetIconCache {
         return out.toList()
     }
 
-    private fun loadOrFetchIconMap(context: Context): Map<String, String> {
-        cachedIconUrls?.let { if (it.isNotEmpty()) return it }
+    private fun loadOrFetchIconMap(
+        context: Context,
+        forceRefresh: Boolean = false,
+    ): Map<String, String> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            cachedIconUrls?.let { cached ->
+                if (cached.isNotEmpty() && (now - cachedIconUrlsFetchedAt) < MAP_TTL_MS) {
+                    return cached
+                }
+            }
+        }
 
         val mapFile = File(iconDir(context), MAP_FILE_NAME)
-        val isFresh = mapFile.exists() &&
+        val diskFresh = !forceRefresh &&
+            mapFile.exists() &&
             mapFile.length() > 16L &&
-            (System.currentTimeMillis() - mapFile.lastModified()) < MAP_TTL_MS
+            (now - mapFile.lastModified()) < MAP_TTL_MS
 
-        if (isFresh) {
+        if (diskFresh) {
             val parsed = parseIconMap(runCatching { mapFile.readText() }.getOrNull())
             if (parsed.isNotEmpty()) {
                 cachedIconUrls = parsed
+                cachedIconUrlsFetchedAt = mapFile.lastModified()
                 return parsed
             }
         }
 
         val url = DaraeiConfig.resolveSafeAppUrl(DaraeiConfig.CRYPTO_ICONS_ENDPOINT)
         val fetched = runCatching {
-            val req = Request.Builder().url(url).get().build()
+            val req = Request.Builder()
+                .url(url)
+                .header("Cache-Control", "no-cache")
+                .get()
+                .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()
@@ -414,6 +663,7 @@ object WidgetIconCache {
             if (parsed.isNotEmpty()) {
                 runCatching { mapFile.writeText(fetched) }
                 cachedIconUrls = parsed
+                cachedIconUrlsFetchedAt = now
                 return parsed
             }
         }
@@ -422,6 +672,7 @@ object WidgetIconCache {
             val parsed = parseIconMap(runCatching { mapFile.readText() }.getOrNull())
             if (parsed.isNotEmpty()) {
                 cachedIconUrls = parsed
+                cachedIconUrlsFetchedAt = mapFile.lastModified()
                 return parsed
             }
         }
@@ -444,38 +695,178 @@ object WidgetIconCache {
         return result
     }
 
-    private fun downloadAndCacheIcon(
+    private fun resolveIconUrl(rawSource: String): String? {
+        val trimmed = rawSource.trim()
+        return when {
+            trimmed.startsWith("https://") || trimmed.startsWith("http://") -> trimmed
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> DaraeiConfig.BASE_URL.trimEnd('/') + trimmed
+            else -> null
+        }
+    }
+
+    /**
+     * Syncs a single icon from an inline SVG, `data:image/...` URI, or HTTP/HTTPS URL with ETag
+     * and TTL revalidation. Returns `true` if a new/updated bitmap was written to disk.
+     */
+    private fun syncIconFromSource(
         context: Context,
         key: String,
-        rawUrl: String,
-    ): Bitmap? {
-        val resolvedUrl = when {
-            rawUrl.startsWith("https://") || rawUrl.startsWith("http://") -> rawUrl
-            rawUrl.startsWith("/") -> DaraeiConfig.BASE_URL.trimEnd('/') + rawUrl
-            else -> return null
+        rawSource: String,
+        circularCrop: Boolean,
+        forceRefresh: Boolean,
+        fingerprintPrefix: String = "",
+    ): Boolean {
+        val trimmed = rawSource.trim()
+        if (trimmed.isEmpty()) return false
+
+        val outFile = File(iconDir(context), "$key.png")
+        val existingMeta = readIconMeta(context, key)
+        val now = System.currentTimeMillis()
+
+        // Inline SVG directly in JSON
+        if (trimmed.startsWith("<svg") || trimmed.startsWith("<?xml")) {
+            val fp = "${fingerprintPrefix}svg:${sha256Short(trimmed)}"
+            if (!forceRefresh && outFile.exists() && outFile.length() > 0L && existingMeta?.fingerprint == fp) {
+                return false
+            }
+            val rendered = renderSvgStringToBitmap(trimmed, ICON_SIZE_PX) ?: return false
+            val prepared = finalizeLiveBitmap(rendered, circularCrop)
+            saveLiveIconToDiskAndMemory(context, key, prepared, fp, etag = null)
+            return true
         }
+
+        // Data URI (`data:image/svg+xml;...` or `data:image/png;base64,...`)
+        if (trimmed.startsWith("data:image/")) {
+            val fp = "${fingerprintPrefix}data:${sha256Short(trimmed)}"
+            if (!forceRefresh && outFile.exists() && outFile.length() > 0L && existingMeta?.fingerprint == fp) {
+                return false
+            }
+            val decoded = decodeDataUriToBitmap(trimmed, ICON_SIZE_PX) ?: return false
+            val prepared = finalizeLiveBitmap(decoded, circularCrop)
+            saveLiveIconToDiskAndMemory(context, key, prepared, fp, etag = null)
+            return true
+        }
+
+        val resolvedUrl = resolveIconUrl(trimmed) ?: return false
+        val fp = "${fingerprintPrefix}url:$resolvedUrl"
+        val sameSource = existingMeta?.fingerprint == fp
+        val stillFresh = !forceRefresh &&
+            sameSource &&
+            outFile.exists() &&
+            outFile.length() > 0L &&
+            (now - existingMeta.fetchedAtMs) < ICON_REVALIDATE_TTL_MS
+        if (stillFresh) return false
+
+        val reqBuilder = Request.Builder()
+            .url(resolvedUrl)
+            .header("Cache-Control", "no-cache")
+            .get()
+        if (sameSource && !existingMeta?.etag.isNullOrBlank() && outFile.exists() && outFile.length() > 0L) {
+            reqBuilder.header("If-None-Match", existingMeta!!.etag!!)
+        }
+
+        var responseEtag: String? = null
+        var notModified = false
         val bytes = runCatching {
-            val req = Request.Builder().url(resolvedUrl).get().build()
-            client.newCall(req).execute().use { resp ->
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 304) {
+                    notModified = true
+                    responseEtag = resp.header("ETag") ?: existingMeta?.etag
+                    return@use null
+                }
                 if (!resp.isSuccessful) return@use null
+                val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+                if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                    return@use null
+                }
+                responseEtag = resp.header("ETag")
                 resp.body?.bytes()
             }
-        }.getOrNull() ?: return null
+        }.getOrNull()
 
-        val source = decodeImageOrSvg(bytes, ICON_SIZE_PX) ?: return null
-        val prepared = prepareCryptoBitmap(source, ICON_SIZE_PX)
+        if (notModified) {
+            writeIconMeta(context, key, IconMeta(fp, now, responseEtag))
+            return false
+        }
+        if (bytes == null || bytes.isEmpty()) return false
+
+        val source = decodeImageOrSvg(bytes, ICON_SIZE_PX) ?: return false
+        val prepared = finalizeLiveBitmap(source, circularCrop)
+        saveLiveIconToDiskAndMemory(context, key, prepared, fp, responseEtag)
+        return true
+    }
+
+    private fun finalizeLiveBitmap(source: Bitmap, circularCrop: Boolean): Bitmap {
+        val prepared = if (circularCrop) {
+            toCircularBitmap(source, ICON_SIZE_PX)
+        } else {
+            prepareCryptoBitmap(source, ICON_SIZE_PX)
+        }
         if (prepared !== source) {
             source.recycle()
         }
+        return prepared
+    }
 
+    private fun saveLiveIconToDiskAndMemory(
+        context: Context,
+        key: String,
+        bitmap: Bitmap,
+        fingerprint: String,
+        etag: String?,
+    ) {
         val outFile = File(iconDir(context), "$key.png")
         runCatching {
             FileOutputStream(outFile).use { fos ->
-                prepared.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
         }
-        memoryCache.put(key, prepared)
-        return prepared
+        writeIconMeta(context, key, IconMeta(fingerprint, System.currentTimeMillis(), etag))
+        memoryCache.put(key, bitmap)
+        // Evict derived size-cached bitmaps so widgets immediately pick up the new PWA icon
+        renderedSiteIconCache.evictAll()
+    }
+
+    private fun readIconMeta(context: Context, key: String): IconMeta? {
+        val file = File(iconDir(context), "$key.src")
+        if (!file.exists()) return null
+        val raw = runCatching { file.readText() }.getOrNull()?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val parts = raw.split("|", limit = 3)
+        if (parts.size < 2) return null
+        val ts = parts[1].toLongOrNull() ?: 0L
+        val etag = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+        return IconMeta(parts[0], ts, etag)
+    }
+
+    private fun writeIconMeta(context: Context, key: String, meta: IconMeta) {
+        val file = File(iconDir(context), "$key.src")
+        runCatching {
+            file.writeText("${meta.fingerprint}|${meta.fetchedAtMs}|${meta.etag.orEmpty()}")
+        }
+    }
+
+    private fun decodeDataUriToBitmap(dataUri: String, sizePx: Int): Bitmap? {
+        val commaIdx = dataUri.indexOf(',')
+        if (commaIdx <= 0 || commaIdx >= dataUri.lastIndex) return null
+        val header = dataUri.substring(0, commaIdx).lowercase()
+        val payload = dataUri.substring(commaIdx + 1)
+        return runCatching {
+            if (header.contains("image/svg+xml")) {
+                val svgText = if (header.contains(";base64")) {
+                    String(Base64.decode(payload, Base64.DEFAULT), Charsets.UTF_8)
+                } else {
+                    URLDecoder.decode(payload, "UTF-8")
+                }
+                renderSvgStringToBitmap(svgText, sizePx)
+            } else if (header.contains(";base64")) {
+                val bytes = Base64.decode(payload, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     private fun decodeImageOrSvg(bytes: ByteArray, sizePx: Int): Bitmap? {
@@ -519,9 +910,8 @@ object WidgetIconCache {
     }
 
     /**
-     * Renders the EXACT `goldCoinSvg` and `goldBarSvg` from `src/index.html` via AndroidSVG,
-     * then draws any badge text (`18K`, `24K`, `999`, `½`, `¼`, `1g`, `مثقال`) with authentic
-     * Vazirmatn Black (900) so Persian & numeric labels match the live site 1:1.
+     * Offline-only emergency fallback for gold/silver/coin assets BEFORE the live PWA syncs its
+     * rendered `<svg>` or `/api/prices` icon. Overridden immediately once live PWA sync completes.
      */
     private fun renderMetalIconBitmap(context: Context, id: String, sizePx: Int): Bitmap {
         val isCoin = id == "coin" || id == "bahar" || id == "halfcoin" ||
@@ -543,9 +933,9 @@ object WidgetIconCache {
         }
 
         val svgMarkup = if (isCoin) {
-            buildExactGoldCoinSvg(hasBadge = coinBadge.isNotEmpty())
+            buildFallbackGoldCoinSvg(hasBadge = coinBadge.isNotEmpty())
         } else {
-            buildExactGoldBarSvg(isSilver = isSilver)
+            buildFallbackGoldBarSvg(isSilver = isSilver)
         }
 
         val bitmap = renderSvgStringToBitmap(svgMarkup, sizePx)
@@ -575,7 +965,7 @@ object WidgetIconCache {
         return bitmap
     }
 
-    private fun buildExactGoldCoinSvg(hasBadge: Boolean): String {
+    private fun buildFallbackGoldCoinSvg(hasBadge: Boolean): String {
         val centerOrnament = if (hasBadge) {
             ""
         } else {
@@ -610,7 +1000,7 @@ object WidgetIconCache {
         """.trimIndent()
     }
 
-    private fun buildExactGoldBarSvg(isSilver: Boolean): String {
+    private fun buildFallbackGoldBarSvg(isSilver: Boolean): String {
         val g1 = if (isSilver) "#ffffff" else "#fffbeb"
         val g2 = if (isSilver) "#e2e8f0" else "#fde047"
         val g3 = if (isSilver) "#94a3b8" else "#eab308"
@@ -677,21 +1067,10 @@ object WidgetIconCache {
     }
 
     /**
-     * Exact Tether (USDT) diamond shield logo with transparent background and ZERO backdrop circle,
-     * matching how Tether is rendered on the live Daraei website.
-     */
-    private fun buildExactTetherSvg(): String = """
-        <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-          <path d="M8.6 4.8 C7.3 4.8 6.2 5.5 5.6 6.7 L1.7 14.3 C1.2 15.3 1.4 16.5 2.1 17.3 L16.2 31.8 C17.2 32.8 18.8 32.8 19.8 31.8 L33.9 17.3 C34.6 16.5 34.8 15.3 34.3 14.3 L30.4 6.7 C29.8 5.5 28.7 4.8 27.4 4.8 Z" fill="#009393"/>
-          <path fill-rule="evenodd" clip-rule="evenodd" d="M10.4 9.5 H25.6 V12.8 H19.8 V15.3 C23.6 15.5 26.5 16.5 26.5 17.7 C26.5 19.0 23.6 20.0 19.8 20.2 V26.3 H16.2 V20.2 C12.4 20.0 9.5 19.0 9.5 17.7 C9.5 16.5 12.4 15.5 16.2 15.3 V12.8 H10.4 V9.5 Z M18.0 19.0 C21.9 19.0 24.6 18.3 24.6 17.5 C24.6 16.8 22.3 16.2 19.8 16.0 V18.1 C19.2 18.2 18.6 18.2 18.0 18.2 C17.4 18.2 16.8 18.2 16.2 18.1 V16.0 C13.7 16.2 11.4 16.8 11.4 17.5 C11.4 18.3 14.1 19.0 18.0 19.0 Z" fill="#FFFFFF"/>
-        </svg>
-    """.trimIndent()
-
-    /**
-     * Scales a crypto PNG cleanly onto a transparent square canvas preserving its exact natural
-     * silhouette (no forced circular crop or backdrop circle). If the source PNG has an accidental
-     * opaque white square matte on all 4 corners, removes only the outer corner-connected white
-     * background while keeping interior white symbols untouched.
+     * Scales a live PWA icon cleanly onto a transparent square canvas preserving its exact natural
+     * silhouette (no forced circular crop or backdrop circle). If the source image has an opaque
+     * white square matte on all 4 corners, removes only the outer corner-connected white background
+     * while keeping interior white symbols untouched.
      */
     internal fun prepareCryptoBitmap(source: Bitmap, sizePx: Int): Bitmap {
         val cleaned = stripOpaqueWhiteMatteIfNeeded(source)

@@ -99,6 +99,10 @@ class DaraeiJsBridge(
                 clearAuthToken()
                 true
             }
+            CMD_SYNC_PWA_ICONS -> {
+                syncPwaIcons(rawJson)
+                true
+            }
             else -> false
         }
     }
@@ -203,8 +207,17 @@ class DaraeiJsBridge(
         }
     }
 
+    private fun syncPwaIcons(rawJson: String) {
+        scope.launch {
+            runCatching {
+                repository.ingestPwaLiveIcons(rawJson)
+            }
+        }
+    }
+
     companion object {
         const val CMD_SYNC_PWA_STATE = "syncPwaState"
+        const val CMD_SYNC_PWA_ICONS = "syncPwaIcons"
         const val CMD_THEME_CHANGED = "onThemeChanged"
         const val CMD_SET_PREFERENCES = "setPreferences"
         const val CMD_CLEAR_AUTH = "clearAuthToken"

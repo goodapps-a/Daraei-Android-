@@ -7,6 +7,7 @@ import com.example.shell.NetworkMonitor
 import com.example.widget.api.DaraeiWidgetApiService
 import com.example.widget.api.PricesFetchResult
 import com.example.widget.api.UserDataFetchResult
+import com.example.widget.cache.AssetIconRequest
 import com.example.widget.cache.WidgetCacheStore
 import com.example.widget.cache.WidgetIconCache
 import com.example.widget.cache.WidgetSelectionStore
@@ -128,23 +129,84 @@ class DaraeiWidgetRepository(
     }
 
     /**
-     * Prefetches real circular crypto PNG icons from `/api/crypto-icons?v=7` for the given items.
+     * Prefetches live icons directly from the PWA (`/api/prices` `icon`, `/api/crypto-icons`,
+     * `/logos/crypto/...`, `/flags/...`) for the given items.
      */
-    suspend fun prefetchIconsForItems(items: List<WatchlistItem>) {
+    suspend fun prefetchIconsForItems(
+        items: List<WatchlistItem>,
+        forceRefresh: Boolean = false,
+    ) {
         if (items.isEmpty() || !networkMonitor.isCurrentlyOnline()) return
-        val pairs = items.map { it.id to it.symbol }
-        runCatching { WidgetIconCache.prefetchIcons(appContext, pairs) }
+        val requests = items.map { item ->
+            AssetIconRequest(
+                id = item.id,
+                symbol = item.symbol,
+                name = item.name,
+                category = item.category,
+                iconUrl = item.iconUrl,
+            )
+        }
+        runCatching { WidgetIconCache.prefetchAssetIcons(appContext, requests, forceRefresh = forceRefresh) }
     }
 
-    suspend fun prefetchIconsForIds(assetIds: List<String>) {
+    suspend fun prefetchIconsForIds(
+        assetIds: List<String>,
+        forceRefresh: Boolean = false,
+    ) {
         if (assetIds.isEmpty() || !networkMonitor.isCurrentlyOnline()) return
-        val byId = cacheStore.loadWatchlist().items.associateBy { it.id }
-        val pairs = assetIds.map { raw ->
+        val byId = cacheStore.loadWatchlist().items.associateBy { it.id.lowercase() }
+        val requests = assetIds.map { raw ->
             val id = raw.trim().lowercase()
-            val sym = byId[id]?.symbol ?: id
-            id to sym
+            val item = byId[id]
+            AssetIconRequest(
+                id = id,
+                symbol = item?.symbol ?: id,
+                name = item?.name,
+                category = item?.category,
+                iconUrl = item?.iconUrl,
+            )
         }
-        runCatching { WidgetIconCache.prefetchIcons(appContext, pairs) }
+        runCatching { WidgetIconCache.prefetchAssetIcons(appContext, requests, forceRefresh = forceRefresh) }
+    }
+
+    /**
+     * Ingests live `<img>` URLs, inline `<svg>` icons, and display labels captured verbatim from
+     * the running PWA WebView DOM so any visual/icon change in the PWA propagates automatically.
+     */
+    suspend fun ingestPwaLiveIcons(payloadJson: String) {
+        if (payloadJson.isBlank()) return
+        val syncResult = runCatching {
+            WidgetIconCache.ingestLivePwaIcons(appContext, payloadJson)
+        }.getOrNull() ?: return
+
+        var labelsChanged = false
+        if (syncResult.liveLabelsById.isNotEmpty()) {
+            val cached = cacheStore.loadWatchlist()
+            if (cached.items.isNotEmpty()) {
+                val updatedItems = cached.items.map { item ->
+                    val live = syncResult.liveLabelsById[item.id.lowercase()]
+                    if (live != null) {
+                        val newName = live.first.ifBlank { item.name }
+                        val newSym = live.second.ifBlank { item.symbol }
+                        if (newName != item.name || newSym != item.symbol) {
+                            labelsChanged = true
+                            item.copy(name = newName, symbol = newSym)
+                        } else {
+                            item
+                        }
+                    } else {
+                        item
+                    }
+                }
+                if (labelsChanged) {
+                    cacheStore.saveWatchlist(cached.copy(items = updatedItems))
+                }
+            }
+        }
+
+        if (syncResult.iconsChanged || labelsChanged) {
+            refreshAllWidgets()
+        }
     }
 
     /**
@@ -251,9 +313,21 @@ class DaraeiWidgetRepository(
             )
         }
         val offline = !networkMonitor.isCurrentlyOnline()
+        val liveById = cacheStore.loadWatchlist().items.associateBy { it.id.lowercase() }
+        val hydratedHoldings = cached.holdings.map { h ->
+            val live = liveById[h.id.lowercase()]
+            if (live != null) {
+                h.copy(
+                    name = live.name.ifBlank { h.name },
+                    symbol = live.symbol.ifBlank { h.symbol },
+                )
+            } else {
+                h
+            }
+        }
         return PortfolioWidgetUiState(
             isLoggedIn = true,
-            summary = PortfolioCalculator.calculatePortfolio(cached.holdings),
+            summary = PortfolioCalculator.calculatePortfolio(hydratedHoldings),
             lastUpdatedEpochMillis = cached.lastUpdatedEpochMillis,
             isOffline = offline,
             currencyUnit = tokenStore.getCurrencyUnit(),
@@ -366,7 +440,7 @@ class DaraeiWidgetRepository(
         cacheStore.clearPortfolio()
     }
 
-    suspend fun syncFromBackend(): WidgetSyncOutcome {
+    suspend fun syncFromBackend(forceIconRefresh: Boolean = false): WidgetSyncOutcome {
         if (!networkMonitor.isCurrentlyOnline()) {
             cacheStore.markWatchlistOffline(true)
             cacheStore.markPortfolioOffline(true)
@@ -487,7 +561,7 @@ class DaraeiWidgetRepository(
                 holdings.forEach { iconIdsToPrefetch.add(it.id) }
             }
 
-            prefetchIconsForIds(iconIdsToPrefetch.toList())
+            prefetchIconsForIds(iconIdsToPrefetch.toList(), forceRefresh = forceIconRefresh)
         } else if (cloudUserData != null && cloudUserData.hasHoldingsField && cloudUserData.transactions.isEmpty()) {
             // Even if price refresh had a transient glitch, empty holdings can still be reflected immediately
             cacheStore.savePortfolio(
