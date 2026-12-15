@@ -6,8 +6,6 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -60,7 +58,7 @@ data class LivePwaIconsSyncResult(
  */
 object WidgetIconCache {
 
-    private const val ICON_DIR_NAME = "widget_icons_v4"
+    private const val ICON_DIR_NAME = "widget_icons_v5"
     private const val MAP_FILE_NAME = "crypto_icons_map.json"
     private const val MAP_TTL_MS = 2L * 60L * 60L * 1000L // 2 hours
     private const val ICON_REVALIDATE_TTL_MS = 6L * 60L * 60L * 1000L // 6 hours
@@ -171,7 +169,7 @@ object WidgetIconCache {
         val cacheRoot = context.applicationContext.cacheDir
         if (!legacyCachesPurged) {
             legacyCachesPurged = true
-            listOf("widget_icons_v2", "widget_icons_v3").forEach { legacy ->
+            listOf("widget_icons_v2", "widget_icons_v3", "widget_icons_v4").forEach { legacy ->
                 val oldDir = File(cacheRoot, legacy)
                 if (oldDir.exists()) {
                     runCatching { oldDir.deleteRecursively() }
@@ -1067,37 +1065,127 @@ object WidgetIconCache {
     }
 
     /**
-     * Scales a live PWA icon cleanly onto a transparent square canvas preserving its exact natural
-     * silhouette (no forced circular crop or backdrop circle). If the source image has an opaque
-     * white square matte on all 4 corners, removes only the outer corner-connected white background
-     * while keeping interior white symbols untouched.
+     * Normalizes a live PWA icon onto a transparent square canvas so ALL icons match the live
+     * Daraei website's uniform circular & equal-size visual style:
+     * 1. Strips opaque white square mattes on all 4 corners while keeping interior white symbols.
+     * 2. If the icon still has an opaque square background on all 4 corners (such as Solana's
+     *    dark/gradient square logo), applies the same circular `border-radius: 50%` crop used by
+     *    the website so square logos never clash with circular logos.
+     * 3. For genuinely transparent-corner icons (e.g., Tether diamond, Gold bar, circular SVGs),
+     *    preserves their natural silhouette and trims excessive empty outer margin so every asset
+     *    renders with uniform visual size.
      */
     internal fun prepareCryptoBitmap(source: Bitmap, sizePx: Int): Bitmap {
         val cleaned = stripOpaqueWhiteMatteIfNeeded(source)
-        if (cleaned.width == sizePx && cleaned.height == sizePx) {
+        val tightBounds = findContentBounds(cleaned)
+
+        // Opaque square OR rounded-square logos (e.g. Solana dark square, even with outer margin)
+        // -> crop to tight content bounds and apply uniform circular `border-radius: 50%` crop
+        if (hasOpaqueSquareBackground(cleaned, tightBounds)) {
+            val circular = toCircularBitmap(cleaned, sizePx, tightBounds)
+            if (cleaned !== source) {
+                cleaned.recycle()
+            }
+            return circular
+        }
+
+        // Trim excessive transparent margin on high-res live icons so all logos share equal visual size
+        val contentRect = findTrimmedContentRect(cleaned, tightBounds)
+        if (contentRect == null && cleaned.width == sizePx && cleaned.height == sizePx) {
             return if (cleaned === source) {
                 source.copy(Bitmap.Config.ARGB_8888, false)
             } else {
                 cleaned
             }
         }
+
         val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val srcW = cleaned.width.coerceAtLeast(1).toFloat()
-        val srcH = cleaned.height.coerceAtLeast(1).toFloat()
-        val scale = minOf(sizePx / srcW, sizePx / srcH)
+        val srcRect = contentRect ?: Rect(0, 0, cleaned.width, cleaned.height)
+        val targetSpan = if (contentRect != null) sizePx * 0.94f else sizePx.toFloat()
+        val srcW = srcRect.width().coerceAtLeast(1).toFloat()
+        val srcH = srcRect.height().coerceAtLeast(1).toFloat()
+        val scale = minOf(targetSpan / srcW, targetSpan / srcH)
         val dstW = srcW * scale
         val dstH = srcH * scale
         val left = (sizePx - dstW) / 2f
         val top = (sizePx - dstH) / 2f
-        val srcRect = Rect(0, 0, cleaned.width, cleaned.height)
         val dstRect = RectF(left, top, left + dstW, top + dstH)
         canvas.drawBitmap(cleaned, srcRect, dstRect, paint)
         if (cleaned !== source) {
             cleaned.recycle()
         }
         return output
+    }
+
+    /**
+     * Detects both sharp-square and rounded-square (including padded square) opaque icons by
+     * sampling the 4 diagonal points at 10% inset inside the tight content bounding box.
+     * For any inscribed circle, diamond (USDT/ETH), or horizontal bar (Gold 18K), those 4 points
+     * lie strictly outside the shape (distance 0.566 > radius 0.50) and remain transparent.
+     */
+    internal fun hasOpaqueSquareBackground(bitmap: Bitmap, bounds: Rect? = findContentBounds(bitmap)): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) return false
+        val rect = bounds ?: Rect(0, 0, w, h)
+        val cw = rect.width()
+        val ch = rect.height()
+        if (cw < 8 || ch < 8) return false
+
+        val insetX = (cw * 0.10f).toInt().coerceAtLeast(1)
+        val insetY = (ch * 0.10f).toInt().coerceAtLeast(1)
+        val leftX = (rect.left + insetX).coerceIn(0, w - 1)
+        val rightX = (rect.right - 1 - insetX).coerceIn(0, w - 1)
+        val topY = (rect.top + insetY).coerceIn(0, h - 1)
+        val bottomY = (rect.bottom - 1 - insetY).coerceIn(0, h - 1)
+
+        val corners = arrayOf(
+            leftX to topY,
+            rightX to topY,
+            leftX to bottomY,
+            rightX to bottomY,
+        )
+        return corners.all { (x, y) -> Color.alpha(bitmap.getPixel(x, y)) >= 200 }
+    }
+
+    private fun findContentBounds(bitmap: Bitmap): Rect? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) return null
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                if (Color.alpha(pixels[rowOffset + x]) > 20) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX <= minX || maxY <= minY) return null
+        return Rect(minX, minY, maxX + 1, maxY + 1)
+    }
+
+    private fun findTrimmedContentRect(bitmap: Bitmap, bounds: Rect?): Rect? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 32 || h < 32 || bounds == null) return null
+        val maxSpanRatio = maxOf(
+            bounds.width().toFloat() / w.toFloat(),
+            bounds.height().toFloat() / h.toFloat(),
+        )
+        // Only trim when excessive transparent outer margin shrinks the visible icon below 84%
+        if (maxSpanRatio >= 0.84f) return null
+        return bounds
     }
 
     internal fun stripOpaqueWhiteMatteIfNeeded(source: Bitmap): Bitmap {
@@ -1163,16 +1251,74 @@ object WidgetIconCache {
         return mutable
     }
 
-    private fun toCircularBitmap(source: Bitmap, sizePx: Int): Bitmap {
-        val output = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val radius = sizePx / 2f
-        canvas.drawCircle(radius, radius, radius, paint)
-        paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
-        val srcRect = Rect(0, 0, source.width, source.height)
-        val dstRect = RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat())
-        canvas.drawBitmap(source, srcRect, dstRect, paint)
+    private fun toCircularBitmap(source: Bitmap, sizePx: Int, cropBounds: Rect? = null): Bitmap {
+        val outSize = sizePx.coerceAtLeast(1)
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
+        val bounds = cropBounds ?: Rect(0, 0, srcW, srcH)
+        // Center-crop (`object-fit: cover`) so rectangular flags or icons never stretch into ovals
+        val minSide = minOf(bounds.width(), bounds.height()).coerceAtLeast(1).toFloat()
+        val cropLeft = bounds.exactCenterX() - minSide / 2f
+        val cropTop = bounds.exactCenterY() - minSide / 2f
+
+        val srcPixels = IntArray(srcW * srcH)
+        source.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+        val dstPixels = IntArray(outSize * outSize)
+
+        val center = (outSize - 1) / 2f
+        val radius = outSize / 2f
+        val maxDist = radius + 0.5f
+        val scale = minSide / outSize.toFloat()
+
+        for (y in 0 until outSize) {
+            val dy = y - center
+            val rowOffset = y * outSize
+            val sy = (cropTop + (y + 0.5f) * scale - 0.5f).coerceIn(0f, (srcH - 1).toFloat())
+            val y0 = sy.toInt()
+            val y1 = (y0 + 1).coerceAtMost(srcH - 1)
+            val wy = sy - y0
+            val wyInv = 1f - wy
+
+            for (x in 0 until outSize) {
+                val dx = x - center
+                val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (dist >= maxDist) {
+                    dstPixels[rowOffset + x] = Color.TRANSPARENT
+                    continue
+                }
+                val edgeAlpha = (maxDist - dist).coerceIn(0f, 1f)
+
+                val sx = (cropLeft + (x + 0.5f) * scale - 0.5f).coerceIn(0f, (srcW - 1).toFloat())
+                val x0 = sx.toInt()
+                val x1 = (x0 + 1).coerceAtMost(srcW - 1)
+                val wx = sx - x0
+                val wxInv = 1f - wx
+
+                val p00 = srcPixels[y0 * srcW + x0]
+                val p10 = srcPixels[y0 * srcW + x1]
+                val p01 = srcPixels[y1 * srcW + x0]
+                val p11 = srcPixels[y1 * srcW + x1]
+
+                val w00 = wxInv * wyInv
+                val w10 = wx * wyInv
+                val w01 = wxInv * wy
+                val w11 = wx * wy
+
+                val a = ((Color.alpha(p00) * w00 + Color.alpha(p10) * w10 + Color.alpha(p01) * w01 + Color.alpha(p11) * w11) * edgeAlpha)
+                    .toInt().coerceIn(0, 255)
+                val r = (Color.red(p00) * w00 + Color.red(p10) * w10 + Color.red(p01) * w01 + Color.red(p11) * w11)
+                    .toInt().coerceIn(0, 255)
+                val g = (Color.green(p00) * w00 + Color.green(p10) * w10 + Color.green(p01) * w01 + Color.green(p11) * w11)
+                    .toInt().coerceIn(0, 255)
+                val b = (Color.blue(p00) * w00 + Color.blue(p10) * w10 + Color.blue(p01) * w01 + Color.blue(p11) * w11)
+                    .toInt().coerceIn(0, 255)
+
+                dstPixels[rowOffset + x] = Color.argb(a, r, g, b)
+            }
+        }
+
+        val output = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+        output.setPixels(dstPixels, 0, outSize, 0, 0, outSize, outSize)
         return output
     }
 }

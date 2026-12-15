@@ -1,6 +1,10 @@
 package com.example
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import androidx.test.core.app.ApplicationProvider
 import com.example.bridge.DaraeiJsBridge
 import com.example.config.DaraeiConfig
@@ -639,5 +643,65 @@ class ProductionHardeningTest {
             forceRefresh = true,
         )
         assertFalse("Background prefetch must not overwrite live DOM-captured PWA icon", overwritten)
+    }
+
+    @Test
+    fun opaqueSquareLogo_suchAsSolana_isClippedToUniformCircle() {
+        // 1. Opaque dark full-bleed square bitmap (resembling Solana's square dark logo)
+        val solSquare = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(18, 22, 34))
+        }
+        assertTrue(
+            "Opaque dark square logo must be detected as opaque square background",
+            WidgetIconCache.hasOpaqueSquareBackground(solSquare),
+        )
+        val processed = WidgetIconCache.prepareCryptoBitmap(solSquare, 64)
+        assertEquals(64, processed.width)
+        assertEquals(64, processed.height)
+        assertEquals(0, Color.alpha(processed.getPixel(0, 0)))
+        assertEquals(0, Color.alpha(processed.getPixel(63, 0)))
+        assertEquals(0, Color.alpha(processed.getPixel(0, 63)))
+        assertEquals(0, Color.alpha(processed.getPixel(63, 63)))
+        assertEquals(255, Color.alpha(processed.getPixel(32, 32)))
+
+        // 2. Padded rounded-square logo (transparent outer margin + rounded corners up to ~18%)
+        val paddedRoundedSquare = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.TRANSPARENT)
+            for (y in 4 until 60) {
+                for (x in 4 until 60) {
+                    // Cut off tiny 3px corner tips to simulate a rounded square
+                    val dx = minOf(x - 4, 59 - x)
+                    val dy = minOf(y - 4, 59 - y)
+                    if (dx + dy >= 4) {
+                        setPixel(x, y, Color.rgb(18, 22, 34))
+                    }
+                }
+            }
+        }
+        assertTrue(
+            "Padded rounded-square logo (e.g. Solana SVG) must also be detected and circularized",
+            WidgetIconCache.hasOpaqueSquareBackground(paddedRoundedSquare),
+        )
+        val processedPadded = WidgetIconCache.prepareCryptoBitmap(paddedRoundedSquare, 64)
+        assertEquals(0, Color.alpha(processedPadded.getPixel(0, 0)))
+        assertEquals(255, Color.alpha(processedPadded.getPixel(32, 32)))
+
+        // 3. True circular logo (e.g. BTC) or diamond (USDT) must NOT be flagged as opaque square
+        val trueCircle = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.TRANSPARENT)
+            for (y in 0 until 64) {
+                for (x in 0 until 64) {
+                    val dx = x - 31.5f
+                    val dy = y - 31.5f
+                    if (dx * dx + dy * dy <= 28f * 28f) {
+                        setPixel(x, y, Color.rgb(38, 161, 123))
+                    }
+                }
+            }
+        }
+        assertFalse(
+            "Circular/diamond transparent-corner icon must not be flagged as opaque square background",
+            WidgetIconCache.hasOpaqueSquareBackground(trueCircle),
+        )
     }
 }
