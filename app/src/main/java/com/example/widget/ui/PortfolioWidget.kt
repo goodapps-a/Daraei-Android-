@@ -1,6 +1,7 @@
 package com.example.widget.ui
 
 import android.content.Context
+import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.Preferences
@@ -293,13 +294,14 @@ class PortfolioWidget : GlanceAppWidget() {
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(modifier = cardModifier) {
+                val isRtlLocale = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
                 // Vertically centered total value + T on the left, circular refresh button placed
                 // immediately to its right, and total P&L % + numeric P&L aligned on the right.
                 Box(
                     modifier = GlanceModifier
                         .fillMaxWidth()
                         .height(metrics.headerHeightDp.dp),
-                    contentAlignment = Alignment.CenterStart,
+                    contentAlignment = if (isRtlLocale) Alignment.CenterEnd else Alignment.CenterStart,
                 ) {
                     Image(
                         provider = ImageProvider(heroResult.bitmap),
@@ -311,7 +313,11 @@ class PortfolioWidget : GlanceAppWidget() {
                     )
 
                     Box(
-                        modifier = GlanceModifier.padding(start = heroResult.refreshLeftDp.dp),
+                        modifier = if (isRtlLocale) {
+                            GlanceModifier.padding(end = heroResult.refreshLeftDp.dp)
+                        } else {
+                            GlanceModifier.padding(start = heroResult.refreshLeftDp.dp)
+                        },
                     ) {
                         Box(
                             modifier = GlanceModifier
@@ -385,27 +391,30 @@ class PortfolioWidget : GlanceAppWidget() {
             offlineLabel = if (isOffline) context.getString(R.string.widget_offline_badge) else null,
             palette = palette,
         )
+        val isRtlLocale = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .height(38.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = GlanceModifier
-                    .size(32.dp)
-                    .background(ImageProvider(palette.refreshButtonBgDrawable))
-                    .clickable(actionRunCallback<RefreshWidgetsAction>()),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    provider = ImageProvider(palette.refreshIconDrawable),
-                    contentDescription = context.getString(R.string.cd_refresh_button),
-                    modifier = GlanceModifier.size(17.dp),
-                )
-            }
+            if (!isRtlLocale) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(32.dp)
+                        .background(ImageProvider(palette.refreshButtonBgDrawable))
+                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(palette.refreshIconDrawable),
+                        contentDescription = context.getString(R.string.cd_refresh_button),
+                        modifier = GlanceModifier.size(17.dp),
+                    )
+                }
 
-            Spacer(modifier = GlanceModifier.width(6.dp))
+                Spacer(modifier = GlanceModifier.width(6.dp))
+            }
 
             Image(
                 provider = ImageProvider(headerBmp),
@@ -416,6 +425,24 @@ class PortfolioWidget : GlanceAppWidget() {
                     .height(38.dp)
                     .clickable(openAction),
             )
+
+            if (isRtlLocale) {
+                Spacer(modifier = GlanceModifier.width(6.dp))
+
+                Box(
+                    modifier = GlanceModifier
+                        .size(32.dp)
+                        .background(ImageProvider(palette.refreshButtonBgDrawable))
+                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(palette.refreshIconDrawable),
+                        contentDescription = context.getString(R.string.cd_refresh_button),
+                        modifier = GlanceModifier.size(17.dp),
+                    )
+                }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.example.widget.ui
 
 import android.content.Context
+import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.Preferences
@@ -122,28 +123,39 @@ internal fun AssetListWidgetCard(
             .applyCardBackground(palette)
             .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
-        // Header row: interactive Refresh button + Vazirmatn title/time + theme-aware Daraei emblem
+        val isRtlLocale = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        // Header row: interactive Refresh button (physical left) + Vazirmatn title/time + logo (physical right)
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .height(38.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = GlanceModifier
-                    .size(32.dp)
-                    .background(ImageProvider(palette.refreshButtonBgDrawable))
-                    .clickable(actionRunCallback<RefreshWidgetsAction>()),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (isRtlLocale) {
                 Image(
-                    provider = ImageProvider(palette.refreshIconDrawable),
-                    contentDescription = context.getString(R.string.cd_refresh_button),
-                    modifier = GlanceModifier.size(17.dp),
+                    provider = ImageProvider(palette.appLogoDrawable),
+                    contentDescription = context.getString(R.string.daraei_logo_desc),
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .clickable(openAction),
                 )
+                Spacer(modifier = GlanceModifier.width(6.dp))
+            } else {
+                Box(
+                    modifier = GlanceModifier
+                        .size(32.dp)
+                        .background(ImageProvider(palette.refreshButtonBgDrawable))
+                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(palette.refreshIconDrawable),
+                        contentDescription = context.getString(R.string.cd_refresh_button),
+                        modifier = GlanceModifier.size(17.dp),
+                    )
+                }
+                Spacer(modifier = GlanceModifier.width(6.dp))
             }
-
-            Spacer(modifier = GlanceModifier.width(6.dp))
 
             Image(
                 provider = ImageProvider(headerBmp),
@@ -155,15 +167,31 @@ internal fun AssetListWidgetCard(
                     .clickable(openAction),
             )
 
-            Spacer(modifier = GlanceModifier.width(6.dp))
-
-            Image(
-                provider = ImageProvider(palette.appLogoDrawable),
-                contentDescription = context.getString(R.string.daraei_logo_desc),
-                modifier = GlanceModifier
-                    .size(28.dp)
-                    .clickable(openAction),
-            )
+            if (isRtlLocale) {
+                Spacer(modifier = GlanceModifier.width(6.dp))
+                Box(
+                    modifier = GlanceModifier
+                        .size(32.dp)
+                        .background(ImageProvider(palette.refreshButtonBgDrawable))
+                        .clickable(actionRunCallback<RefreshWidgetsAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(palette.refreshIconDrawable),
+                        contentDescription = context.getString(R.string.cd_refresh_button),
+                        modifier = GlanceModifier.size(17.dp),
+                    )
+                }
+            } else {
+                Spacer(modifier = GlanceModifier.width(6.dp))
+                Image(
+                    provider = ImageProvider(palette.appLogoDrawable),
+                    contentDescription = context.getString(R.string.daraei_logo_desc),
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .clickable(openAction),
+                )
+            }
         }
 
         Spacer(modifier = GlanceModifier.height(8.dp))
