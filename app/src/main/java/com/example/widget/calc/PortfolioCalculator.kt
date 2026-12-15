@@ -145,7 +145,9 @@ object PortfolioCalculator {
             )
         }
 
-        val computed = holdings.map { calculateHolding(it) }
+        val computed = holdings
+            .map { calculateHolding(it) }
+            .sortedByDescending { it.currentValue }
         var totalCost = BigDecimal.ZERO
         var totalCurrent = BigDecimal.ZERO
 

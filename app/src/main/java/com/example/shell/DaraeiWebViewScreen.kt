@@ -398,12 +398,12 @@ fun DaraeiWebViewScreen(
                             return when (val action = WebViewNavigationPolicy.decide(reqUrl)) {
                                 NavigationAction.LoadInWebView -> false
                                 is NavigationAction.OpenOAuthInCustomTab -> {
-                                    Toast.makeText(
-                                        ctx,
-                                        ctx.getString(R.string.google_login_opening),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                    openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
+                                    launchOAuthInCustomTab(
+                                        context = ctx,
+                                        url = action.url,
+                                        toolbarColor = latestCustomTabToolbarColor,
+                                        isDarkMode = latestIsPwaDarkMode,
+                                    )
                                     true
                                 }
                                 is NavigationAction.OpenExternalInCustomTab -> {
@@ -524,15 +524,45 @@ fun DaraeiWebViewScreen(
                                 when (val action = WebViewNavigationPolicy.decide(hitUrl)) {
                                     NavigationAction.LoadInWebView -> view.loadUrl(hitUrl)
                                     is NavigationAction.OpenOAuthInCustomTab ->
-                                        openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
+                                        launchOAuthInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     is NavigationAction.OpenExternalInCustomTab ->
                                         openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
                                     is NavigationAction.OpenSystemIntent ->
                                         openSystemIntent(ctx, action.url)
                                     NavigationAction.Block -> Unit
                                 }
+                                return false
                             }
-                            return false
+
+                            val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                            val popupInterceptor = WebView(ctx).apply {
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        popupView: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean {
+                                        val popupUrl = request?.url?.toString()
+                                        when (val action = WebViewNavigationPolicy.decide(popupUrl)) {
+                                            NavigationAction.LoadInWebView -> {
+                                                if (!popupUrl.isNullOrBlank()) view?.loadUrl(popupUrl)
+                                            }
+                                            is NavigationAction.OpenOAuthInCustomTab ->
+                                                launchOAuthInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
+                                            is NavigationAction.OpenExternalInCustomTab ->
+                                                openInCustomTab(ctx, action.url, latestCustomTabToolbarColor, latestIsPwaDarkMode)
+                                            is NavigationAction.OpenSystemIntent ->
+                                                openSystemIntent(ctx, action.url)
+                                            NavigationAction.Block -> Unit
+                                        }
+                                        popupView?.stopLoading()
+                                        popupView?.destroy()
+                                        return true
+                                    }
+                                }
+                            }
+                            transport.webView = popupInterceptor
+                            resultMsg.sendToTarget()
+                            return true
                         }
                     }
 
@@ -1480,6 +1510,35 @@ private fun ConnectionErrorScreen(
     }
 }
 
+private object OAuthCustomTabGuard {
+    private const val DEBOUNCE_MS = 1_500L
+    @Volatile
+    private var lastLaunchAtMs: Long = 0L
+
+    @Synchronized
+    fun shouldAllowLaunch(nowMs: Long = android.os.SystemClock.elapsedRealtime()): Boolean {
+        if (nowMs - lastLaunchAtMs < DEBOUNCE_MS) return false
+        lastLaunchAtMs = nowMs
+        return true
+    }
+}
+
+private fun launchOAuthInCustomTab(
+    context: Context,
+    url: String,
+    toolbarColor: Int,
+    isDarkMode: Boolean,
+) {
+    // Guard against double-tap or duplicate JS redirect overwriting Chrome's oauth_state cookie
+    if (!OAuthCustomTabGuard.shouldAllowLaunch()) return
+    Toast.makeText(
+        context,
+        context.getString(R.string.google_login_opening),
+        Toast.LENGTH_SHORT,
+    ).show()
+    openInCustomTab(context, url, toolbarColor, isDarkMode)
+}
+
 private fun openInCustomTab(
     context: Context,
     url: String,
@@ -1501,7 +1560,15 @@ private fun openInCustomTab(
             .setShowTitle(true)
             .setUrlBarHidingEnabled(false)
             .build()
-        val providerPackage = CustomTabsClient.getPackageName(context, null)
+        // Prefer Google Chrome on OEM ROMs (e.g., Xiaomi/MIUI) so OAuth cookies and Verified App Links
+        // are not isolated or stripped by Mi Browser's custom tab implementation.
+        val preferredChromePackages = listOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+        )
+        val providerPackage = CustomTabsClient.getPackageName(context, preferredChromePackages, true)
+            ?: CustomTabsClient.getPackageName(context, null)
         if (!providerPackage.isNullOrBlank()) {
             customTabsIntent.intent.setPackage(providerPackage)
         }

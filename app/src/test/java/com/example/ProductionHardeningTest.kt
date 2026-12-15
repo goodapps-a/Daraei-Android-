@@ -478,7 +478,7 @@ class ProductionHardeningTest {
     }
 
     @Test
-    fun portfolioLayoutMetrics_fitTwoAndThreeRowsWithoutClippingAndMatchExactBitmapAspectRatio() {
+    fun portfolioLayoutMetrics_fitOneTwoAndThreeRowsWithoutClippingAndSortTopThreeLargest() {
         val boxes = listOf(
             340f to 200f, // MIUI 4x2 reference card
             300f to 140f, // Compact launcher 4x2
@@ -486,49 +486,82 @@ class ProductionHardeningTest {
         )
 
         for ((w, h) in boxes) {
+            val oneRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 1)
             val twoRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 2)
             val threeRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 3)
+            val fiveRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 5)
 
-            // Both 2-row and 3-row layouts must fit inside widgetHeightDp with ZERO bottom clipping
+            // 1-holding card trims cleanly from the bottom instead of leaving an empty void
+            assertTrue("Expected compactSingleCard=true for 1 holding", oneRow.compactSingleCard)
+            assertTrue("1-holding cardHeight (${oneRow.cardHeightDp}) should be smaller than cell height ($h)", oneRow.cardHeightDp < h)
+            assertFalse(twoRow.compactSingleCard)
+            assertFalse(threeRow.compactSingleCard)
+
+            // 1, 2, and 3-row layouts must fit inside widgetHeightDp with ZERO bottom clipping
+            val used1 = oneRow.padTopDp + oneRow.padBottomDp + oneRow.headerHeightDp +
+                com.example.widget.ui.PortfolioLayoutMetrics.DIVIDER_HEIGHT_DP + oneRow.rowHeightDp
             val used2 = twoRow.padTopDp + twoRow.padBottomDp + twoRow.headerHeightDp +
                 com.example.widget.ui.PortfolioLayoutMetrics.DIVIDER_HEIGHT_DP + (2f * twoRow.rowHeightDp)
             val used3 = threeRow.padTopDp + threeRow.padBottomDp + threeRow.headerHeightDp +
                 com.example.widget.ui.PortfolioLayoutMetrics.DIVIDER_HEIGHT_DP + (3f * threeRow.rowHeightDp)
 
+            assertTrue("1-row layout overflowed ${w}x${h}: used=$used1", used1 <= oneRow.cardHeightDp + 0.5f)
             assertTrue("2-row layout overflowed ${w}x${h}: used=$used2", used2 <= h + 0.5f)
             assertTrue("3-row layout overflowed ${w}x${h}: used=$used3", used3 <= h + 0.5f)
+
+            // Portfolio widget displays top 3 largest holdings without LazyColumn scrolling or stray dividers
+            assertFalse(oneRow.useScrollableList)
             assertFalse(twoRow.useScrollableList)
             assertFalse(threeRow.useScrollableList)
+            assertFalse(fiveRow.useScrollableList)
 
-            // 2-row mode must scale rows significantly larger than 3-row mode (matching both screenshots)
+            // 2-row mode scales rows larger than 3-row mode
             assertTrue(
                 "Expected 2-row height (${twoRow.rowHeightDp}) > 3-row height (${threeRow.rowHeightDp}) on ${w}x${h}",
                 twoRow.rowHeightDp > threeRow.rowHeightDp + 6f,
             )
-
-            // 4+ holdings must enable smooth scrollable list
-            val fiveRow = com.example.widget.ui.PortfolioLayoutMetrics.compute(w, h, holdingCount = 5)
-            assertTrue(fiveRow.useScrollableList)
         }
 
-        // Verify exact rendered bitmap aspect ratio matches PortfolioLayoutMetrics & stays under API 30 Binder limit
+        // Verify 4 holdings (3 large 1B + 1 dust 1,000 Toman) sort descending so top-3 excludes dust
+        val summary = com.example.widget.calc.PortfolioCalculator.calculatePortfolio(
+            listOf(
+                PortfolioHoldingInput("dust", "خرد", "DUST", 1.0, 1_000.0, 1_000.0),
+                PortfolioHoldingInput("eur", "یورو", "EUR", 1_000.0, 900_000.0, 1_000_000.0),
+                PortfolioHoldingInput("omr", "ریال عمان", "OMR", 1_000.0, 1_100_000.0, 1_200_000.0),
+                PortfolioHoldingInput("gold18", "طلا", "18", 1_000.0, 950_000.0, 1_100_000.0),
+            ),
+        )
+        val top3Ids = summary.holdings.take(com.example.widget.ui.PortfolioLayoutMetrics.MAX_TOP_HOLDINGS).map { it.id }
+        assertEquals(listOf("omr", "gold18", "eur"), top3Ids)
+
+        // Verify unified dark card drawable between Single Asset and Portfolio/List widgets
+        val darkSingle = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK, isSingleCard = true)
+        val darkList = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK, isSingleCard = false)
+        assertEquals(darkSingle.cardBgDrawable, darkList.cardBgDrawable)
+
+        // Verify hero header with huge 11-digit total value positions refresh button cleanly without collision
         val miuiMetrics = com.example.widget.ui.PortfolioLayoutMetrics.compute(340f, 200f, holdingCount = 3)
-        val palette = WidgetThemePalettes.forStyle(context, WidgetThemeStyle.DARK)
-        val hero = WidgetBitmapRenderer.renderPortfolioHeroHeader(
+        val heroRes = WidgetBitmapRenderer.renderPortfolioHeroHeaderWithMetrics(
             context = context,
-            headerLabel = "Portfolio",
-            totalValueNumber = "44,757,185",
+            totalValueNumber = "20,043,615,615",
             unitShort = "T",
-            pnlPercentText = "-1.74%",
-            pnlAmountText = "-792,755",
-            updatedTime = "20:22",
-            isProfit = false,
+            pnlPercentText = "+20.11%",
+            pnlAmountText = "+3,355,500,000",
+            updatedTime = "12:05",
+            isProfit = true,
             privacyMode = false,
             offlineLabel = null,
-            palette = palette,
+            palette = darkList,
             targetWidthDp = miuiMetrics.innerWidthDp,
             targetHeightDp = miuiMetrics.headerHeightDp,
         )
+        assertTrue("Refresh button left (${heroRes.refreshLeftDp}) must be > 15dp", heroRes.refreshLeftDp > 15f)
+        assertTrue("Refresh button size (${heroRes.refreshSizeDp}) must be in 19..22dp", heroRes.refreshSizeDp in 19f..22f)
+        assertTrue(
+            "Refresh button right edge must stay within left 72% of header",
+            heroRes.refreshLeftDp + heroRes.refreshSizeDp < miuiMetrics.innerWidthDp * 0.72f,
+        )
+
         val holding = PortfolioHoldingComputed(
             id = "sol",
             name = "سولانا",
@@ -545,14 +578,14 @@ class ProductionHardeningTest {
             currencyUnit = CurrencyUnit.TOMAN,
             unitShort = "T",
             privacyMode = false,
-            palette = palette,
+            palette = darkList,
             drawBottomDivider = true,
             targetWidthDp = miuiMetrics.innerWidthDp,
             targetHeightDp = miuiMetrics.rowHeightDp,
         )
 
         val expectedHeroAspect = miuiMetrics.innerWidthDp / miuiMetrics.headerHeightDp
-        val actualHeroAspect = hero.width.toFloat() / hero.height.toFloat()
+        val actualHeroAspect = heroRes.bitmap.width.toFloat() / heroRes.bitmap.height.toFloat()
         assertTrue(
             "Hero aspect ratio mismatch: expected=$expectedHeroAspect actual=$actualHeroAspect",
             kotlin.math.abs(expectedHeroAspect - actualHeroAspect) < 0.12f,
@@ -565,7 +598,7 @@ class ProductionHardeningTest {
             kotlin.math.abs(expectedRowAspect - actualRowAspect) < 0.2f,
         )
 
-        val totalBinderBytes = hero.allocationByteCount + (WidgetBitmapRenderer.maxVisibleRows() * row.allocationByteCount)
+        val totalBinderBytes = heroRes.bitmap.allocationByteCount + (3 * row.allocationByteCount)
         assertTrue(
             "Portfolio Binder payload exceeded safe 750KB budget on API 30: $totalBinderBytes",
             totalBinderBytes < 750_000,

@@ -154,18 +154,14 @@ internal fun PreviewWidgetCardSurface(
             colors = listOf(Color(0x9EFFFFFF), Color(0x78F1F6FC), Color(0x8CF8FAFC)),
         )
         palette.isDark -> Brush.linearGradient(
-            colors = if (isSingleCard) {
-                listOf(Color(0xFF13161E), Color(0xFF13161E))
-            } else {
-                listOf(Color(0xFF16181D), Color(0xFF16181D))
-            },
+            colors = listOf(Color(0xFF13161E), Color(0xFF13161E)),
         )
         else -> Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0xFFFFFFFF)))
     }
     val borderColor = when {
         palette.isGlass && palette.isDark -> Color(0x45FFFFFF)
         palette.isGlass -> Color(0xD9FFFFFF)
-        palette.isDark -> Color(0xFF2A2E37)
+        palette.isDark -> Color(0xFF252A36)
         else -> Color(0xFFE2E8F0)
     }
 
@@ -204,7 +200,7 @@ private fun PreviewRefreshPill(palette: WidgetPalette) {
                 when {
                     palette.isGlass && palette.isDark -> Color(0x26FFFFFF)
                     palette.isGlass -> Color(0x66FFFFFF)
-                    palette.isDark -> Color(0xFF232833)
+                    palette.isDark -> Color(0xFF1C212C)
                     else -> Color(0xFFF1F5F9)
                 },
             )
@@ -213,7 +209,7 @@ private fun PreviewRefreshPill(palette: WidgetPalette) {
                 when {
                     palette.isGlass && palette.isDark -> Color(0x45FFFFFF)
                     palette.isGlass -> Color(0xB8FFFFFF)
-                    palette.isDark -> Color(0xFF353D4F)
+                    palette.isDark -> Color(0xFF2E3545)
                     else -> Color(0xFFE2E8F0)
                 },
                 CircleShape,
@@ -362,16 +358,17 @@ internal fun LivePortfolioWidgetPreview(
     } else {
         stringResource(R.string.unit_toman_short)
     }
-    val headerLabel = stringResource(R.string.preview_portfolio_title)
-
     val effectiveHoldings = remember(holdings) {
-        holdings.take(3).ifEmpty {
-            listOf(
-                PortfolioHoldingComputed("gold18", "طلای ۱۸ عیار", "18", 1.0, 21_847_000.0, 24_623_900.0, 2_776_900.0, 12.71),
-                PortfolioHoldingComputed("sol", "سولانا", "SOL", 2.0, 21_990_000.0, 18_421_785.0, -3_568_215.0, -16.23),
-                PortfolioHoldingComputed("usd", "دلار آمریکا", "USD", 20.0, 1_711_500.0, 1_711_500.0, 0.0, 0.0),
-            )
-        }
+        holdings
+            .sortedByDescending { it.currentValue }
+            .take(3)
+            .ifEmpty {
+                listOf(
+                    PortfolioHoldingComputed("gold18", "طلای ۱۸ عیار", "18", 1.0, 21_847_000.0, 24_623_900.0, 2_776_900.0, 12.71),
+                    PortfolioHoldingComputed("sol", "سولانا", "SOL", 2.0, 21_990_000.0, 18_421_785.0, -3_568_215.0, -16.23),
+                    PortfolioHoldingComputed("usd", "دلار آمریکا", "USD", 20.0, 1_711_500.0, 1_711_500.0, 0.0, 0.0),
+                )
+            }
     }
     val effectiveTotal = if (holdings.isNotEmpty()) totalValue else 44_757_185.0
     val effectivePnlPct = if (holdings.isNotEmpty()) totalPnlPercent else -1.74
@@ -387,10 +384,9 @@ internal fun LivePortfolioWidgetPreview(
         )
     }
 
-    val heroBmp = remember(effectiveTotal, effectivePnlPct, effectivePnlAmt, currencyUnit, privacyMode, palette, metrics) {
-        WidgetBitmapRenderer.renderPortfolioHeroHeader(
+    val heroResult = remember(effectiveTotal, effectivePnlPct, effectivePnlAmt, currencyUnit, privacyMode, palette, metrics) {
+        WidgetBitmapRenderer.renderPortfolioHeroHeaderWithMetrics(
             context = context,
-            headerLabel = headerLabel,
             totalValueNumber = PortfolioCalculator.formatMoney(
                 amountInToman = effectiveTotal,
                 unit = currencyUnit,
@@ -439,7 +435,7 @@ internal fun LivePortfolioWidgetPreview(
             modifier = modifier
                 .widthIn(max = previewW.dp)
                 .fillMaxWidth()
-                .height(previewH.dp),
+                .height(metrics.cardHeightDp.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -455,23 +451,24 @@ internal fun LivePortfolioWidgetPreview(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(metrics.headerHeightDp.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
                     Image(
-                        bitmap = heroBmp.asImageBitmap(),
+                        bitmap = heroResult.bitmap.asImageBitmap(),
                         contentDescription = null,
                         contentScale = ContentScale.FillBounds,
                         modifier = Modifier.fillMaxSize(),
                     )
                     Box(
                         modifier = Modifier
-                            .padding(start = 78.dp, top = 0.dp)
-                            .size(20.dp)
+                            .padding(start = heroResult.refreshLeftDp.dp)
+                            .size(heroResult.refreshSizeDp.dp)
                             .clip(CircleShape)
                             .background(
                                 when {
                                     palette.isGlass && palette.isDark -> Color(0x26FFFFFF)
                                     palette.isGlass -> Color(0x66FFFFFF)
-                                    palette.isDark -> Color(0xFF232833)
+                                    palette.isDark -> Color(0xFF1C212C)
                                     else -> Color(0xFFF1F5F9)
                                 },
                             )
@@ -480,7 +477,7 @@ internal fun LivePortfolioWidgetPreview(
                                 when {
                                     palette.isGlass && palette.isDark -> Color(0x45FFFFFF)
                                     palette.isGlass -> Color(0xB8FFFFFF)
-                                    palette.isDark -> Color(0xFF353D4F)
+                                    palette.isDark -> Color(0xFF2E3545)
                                     else -> Color(0xFFE2E8F0)
                                 },
                                 CircleShape,
@@ -490,7 +487,7 @@ internal fun LivePortfolioWidgetPreview(
                         Image(
                             painter = painterResource(palette.refreshIconDrawable),
                             contentDescription = null,
-                            modifier = Modifier.size(11.dp),
+                            modifier = Modifier.size((heroResult.refreshSizeDp * 0.54f).dp),
                         )
                     }
                 }
